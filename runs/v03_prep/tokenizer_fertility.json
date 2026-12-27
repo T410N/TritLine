@@ -1,0 +1,104 @@
+[
+  {
+    "name": "LGAI-EXAONE/EXAONE-4.0-1.2B",
+    "source": "/home/khwl/Desktop/KHWL_2026/TritLine/data/tokenizers/LGAI-EXAONE__EXAONE-4.0-1.2B/tokenizer.json",
+    "vocab_size": 102438,
+    "domains": {
+      "korean_tech_chat": {
+        "tokens": 185,
+        "chars": 321,
+        "words": 67,
+        "tokens_per_char": 0.5763239875389408,
+        "tokens_per_word": 2.7611940298507465,
+        "byte_fallbacks": 0,
+        "lossless_roundtrip": true
+      },
+      "english_gre_reading": {
+        "tokens": 130,
+        "chars": 787,
+        "words": 90,
+        "tokens_per_char": 0.16518424396442186,
+        "tokens_per_word": 1.4444444444444444,
+        "byte_fallbacks": 0,
+        "lossless_roundtrip": true
+      },
+      "c_verilog_rtl": {
+        "tokens": 397,
+        "chars": 870,
+        "words": 112,
+        "tokens_per_char": 0.45632183908045976,
+        "tokens_per_word": 3.544642857142857,
+        "byte_fallbacks": 0,
+        "lossless_roundtrip": true
+      }
+    }
+  },
+  {
+    "name": "Qwen/Qwen3-4B",
+    "source": "/home/khwl/Desktop/KHWL_2026/TritLine/data/tokenizers/Qwen__Qwen3-4B/tokenizer.json",
+    "vocab_size": 151669,
+    "domains": {
+      "korean_tech_chat": {
+        "tokens": 237,
+        "chars": 321,
+        "words": 67,
+        "tokens_per_char": 0.7383177570093458,
+        "tokens_per_word": 3.537313432835821,
+        "byte_fallbacks": 19,
+        "lossless_roundtrip": true
+      },
+      "english_gre_reading": {
+        "tokens": 137,
+        "chars": 787,
+        "words": 90,
+        "tokens_per_char": 0.17407878017789072,
+        "tokens_per_word": 1.5222222222222221,
+        "byte_fallbacks": 0,
+        "lossless_roundtrip": true
+      },
+      "c_verilog_rtl": {
+        "tokens": 318,
+        "chars": 870,
+        "words": 112,
+        "tokens_per_char": 0.36551724137931035,
+        "tokens_per_word": 2.8392857142857144,
+        "byte_fallbacks": 0,
+        "lossless_roundtrip": true
+      }
+    }
+  },
+  {
+    "name": "Qwen/Qwen2.5-3B",
+    "source": "/home/khwl/Desktop/KHWL_2026/TritLine/data/tokenizers/Qwen__Qwen2.5-3B/tokenizer.json",
+    "vocab_size": 151665,
+    "domains": {
+      "korean_tech_chat": {
+        "tokens": 237,
+        "chars": 321,
+        "words": 67,
+        "tokens_per_char": 0.7383177570093458,
+        "tokens_per_word": 3.537313432835821,
+        "byte_fallbacks": 19,
+        "lossless_roundtrip": true
+      },
+      "english_gre_reading": {
+        "tokens": 137,
+        "chars": 787,
+        "words": 90,
+        "tokens_per_char": 0.17407878017789072,
+        "tokens_per_word": 1.5222222222222221,
+        "byte_fallbacks": 0,
+        "lossless_roundtrip": true
+      },
+      "c_verilog_rtl": {
+        "tokens": 318,
+        "chars": 870,
+        "words": 112,
+        "tokens_per_char": 0.36551724137931035,
+        "tokens_per_word": 2.8392857142857144,
+        "byte_fallbacks": 0,
+        "lossless_roundtrip": true
+      }
+    }
+  }
+]

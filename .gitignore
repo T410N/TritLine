@@ -1,0 +1,44 @@
+# Virtual environments & Python caches
+.venv/
+.venv-cuda/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# C++ build artifacts
+runtime/build/
+
+# Large datasets, checkpoints, models, and binary dumps
+data/
+*.safetensors
+*.pt
+*.pth
+*.trit
+*.gguf
+golden*.bin
+
+# Ignore runs/ contents by default, keeping only lightweight transfer/benchmark artifacts
+runs/*
+
+# Exception 1: Lightweight 48K pruned & Hot-4K recalibrated tokenizers + reports (for 3090 & M3/M4 tests)
+!runs/v03_prep/
+runs/v03_prep/*
+!runs/v03_prep/pruned_exaone4_48k/
+!runs/v03_prep/pruned_exaone4_48k/**
+!runs/v03_prep/pruned_exaone4_48k_recal/
+!runs/v03_prep/pruned_exaone4_48k_recal/**
+!runs/v03_prep/*.json
+!runs/v03_prep/*.txt
+
+# Exception 2: 255H real-silicon benchmark logs & lightweight JSON summaries
+!runs/track_a/
+runs/track_a/*
+!runs/track_a/*.txt
+
+!runs/v03_12b/
+runs/v03_12b/*
+!runs/v03_12b/*.txt
+!runs/v03_12b/*.json
+
+!runs/factkb_comparison.json

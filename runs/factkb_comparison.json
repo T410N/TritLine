@@ -1,0 +1,35 @@
+[
+  {
+    "model_name": "minicore-v0.1",
+    "exact_match_pct": 0.0,
+    "token_recall_pct": 0.0,
+    "mean_target_log_prob": -5.5480740356445315,
+    "target_ppl": 256.74260232668377,
+    "num_queries": 100,
+    "l3_total_mb": 3.84375,
+    "tier1_dram_mb": 9.326024055480957,
+    "tier2_pkm_read_kib": 0.0
+  },
+  {
+    "model_name": "minicore-v0.2-spine-bias",
+    "exact_match_pct": 0.0,
+    "token_recall_pct": 0.0,
+    "mean_target_log_prob": -4.902504482269287,
+    "target_ppl": 134.6265275706384,
+    "num_queries": 100,
+    "l3_total_mb": 4.96875,
+    "tier1_dram_mb": 8.425841331481934,
+    "tier2_pkm_read_kib": 0.0
+  },
+  {
+    "model_name": "minicore-v0.2-full-pkm",
+    "exact_match_pct": 0.0,
+    "token_recall_pct": 10.0,
+    "mean_target_log_prob": -4.874886665344238,
+    "target_ppl": 130.95931014138375,
+    "num_queries": 100,
+    "l3_total_mb": 4.96875,
+    "tier1_dram_mb": 8.425841331481934,
+    "tier2_pkm_read_kib": 24.0
+  }
+]

@@ -1,0 +1,57 @@
+{
+  "mode": "exaone12b",
+  "source_safetensors": "/home/khwl/Desktop/KHWL_2026/TritLine/data/checkpoints/LGAI-EXAONE__EXAONE-4.0-1.2B/model.safetensors",
+  "vocab_map": "/home/khwl/Desktop/KHWL_2026/TritLine/runs/v03_prep/pruned_exaone4_48k/vocab_map.json",
+  "surgery": {
+    "model_name": "tritline-v0.3-exaone12b",
+    "src_vocab_size": 102400,
+    "dst_vocab_size": 49152,
+    "vocab_pruned": true,
+    "n_layers": 30,
+    "gla_expanded_layers": 23,
+    "gqa_copied_layers": 7,
+    "tier0_spine_layers": 30,
+    "pkm_attached": true,
+    "pkm_init_mode": "zero_values",
+    "norm_placement": "qk_reorder_ln",
+    "gqa_sub_ln": false,
+    "rope_scaling": {
+      "rope_type": "llama3",
+      "factor": 16.0,
+      "high_freq_factor": 4.0,
+      "low_freq_factor": 1.0,
+      "original_max_position_embeddings": 8192
+    }
+  },
+  "trit": {
+    "path": "/home/khwl/Desktop/KHWL_2026/TritLine/runs/v03_12b/tritline_v03_exaone12b.trit",
+    "version": 3,
+    "arch_flags": 15,
+    "hot_vocab_size": 4096,
+    "hot_conf_threshold": 0.85,
+    "num_tensors": 500,
+    "total_bytes": 1376268160,
+    "model_name": "tritline-v0.3-exaone12b",
+    "include_int8_lm_head": true,
+    "include_int4_hot_lm_head": true
+  },
+  "golden": {
+    "path": "/home/khwl/Desktop/KHWL_2026/TritLine/runs/v03_12b/golden_v03_12b.bin",
+    "seq_len": 4,
+    "token_ids": [
+      3917,
+      3907,
+      3951,
+      1526
+    ],
+    "argmax_ids": [
+      6997,
+      10499,
+      10499,
+      10499
+    ]
+  },
+  "peak_rss_mib": 12559.76,
+  "peak_rss_gib": 12.265,
+  "elapsed_sec": 41.34
+}

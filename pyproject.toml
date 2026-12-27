@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "minicore"
+version = "0.1.0"
+description = "CPU-Native LLM Architecture Prototype (MiniCore-v0.1, Track B)"
+readme = "DESIGN_SPEC.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "pyyaml>=6.0",
+    "tiktoken>=0.7.0",
+    "datasets>=2.18.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

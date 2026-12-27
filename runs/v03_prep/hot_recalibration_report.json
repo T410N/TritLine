@@ -1,0 +1,299 @@
+{
+  "src_dir": "/home/khwl/Desktop/KHWL_2026/TritLine/runs/v03_prep/pruned_exaone4_48k",
+  "out_dir": "/home/khwl/Desktop/KHWL_2026/TritLine/runs/v03_prep/pruned_exaone4_48k_recal",
+  "vocab_size": 49152,
+  "kept_merges": 48534,
+  "exact_vocab_set_identical": true,
+  "exact_segmentation_invariant": true,
+  "all_lossless_roundtrip": true,
+  "hot_vocab_size": 4096,
+  "hot_alt_size": 3072,
+  "pinned_control_tokens": [
+    "[PAD]",
+    "[BOS]",
+    "[EOS]",
+    "[UNK]",
+    "[|endofturn|]",
+    "[|user|]",
+    "[|assistant|]",
+    "[|system|]",
+    "[|tool|]",
+    "<|endoftext|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_result>",
+    "</tool_result>"
+  ],
+  "calibration_corpus": {
+    "mode": "offline_builtin_plus_local",
+    "sources": {
+      "ko": [
+        "builtin_ko (20 docs)"
+      ],
+      "en_gre": [
+        "builtin_en_gre (13 docs)"
+      ],
+      "code": [
+        "builtin_c_verilog (2 docs)",
+        "local_repo_code (16 files)"
+      ]
+    },
+    "domain_tokens": {
+      "ko": 2412,
+      "en_gre": 1097,
+      "code": 68358
+    },
+    "total_tokens": 71867,
+    "unique_observed_tokens": 3736,
+    "domain_weights": {
+      "ko": 0.48,
+      "en_gre": 0.32,
+      "code": 0.2
+    },
+    "empirical_weight_alpha": 0.7419
+  },
+  "slot_composition_hot_4k": {
+    "before": {
+      "pinned_control": 16,
+      "dead_added": 365,
+      "ascii_text": 2140,
+      "raw_nonascii_byte": 128,
+      "partial_utf8_multi": 267,
+      "hangul": 1180
+    },
+    "after": {
+      "pinned_control": 16,
+      "ascii_text": 2272,
+      "hangul": 1780,
+      "partial_utf8_multi": 10,
+      "dead_added": 8,
+      "raw_nonascii_byte": 10
+    }
+  },
+  "slot_composition_hot_3072": {
+    "before": {
+      "pinned_control": 16,
+      "dead_added": 365,
+      "ascii_text": 1476,
+      "raw_nonascii_byte": 128,
+      "partial_utf8_multi": 250,
+      "hangul": 837
+    },
+    "after": {
+      "pinned_control": 16,
+      "ascii_text": 1657,
+      "hangul": 1374,
+      "partial_utf8_multi": 10,
+      "dead_added": 5,
+      "raw_nonascii_byte": 10
+    }
+  },
+  "standard_4domain_comparison": {
+    "korean_tech_chat": {
+      "tokens": 196,
+      "lossless": true,
+      "before_hot_4k_pct": 70.92,
+      "after_hot_4k_pct": 87.24,
+      "delta_hot_4k_pp": 16.32,
+      "before_hot_3072_pct": 68.88,
+      "after_hot_3072_pct": 82.65,
+      "delta_hot_3072_pp": 13.77
+    },
+    "english_gre_reading": {
+      "tokens": 141,
+      "lossless": true,
+      "before_hot_4k_pct": 49.65,
+      "after_hot_4k_pct": 58.16,
+      "delta_hot_4k_pp": 8.51,
+      "before_hot_3072_pct": 46.1,
+      "after_hot_3072_pct": 54.61,
+      "delta_hot_3072_pp": 8.51
+    },
+    "c_verilog_rtl": {
+      "tokens": 411,
+      "lossless": true,
+      "before_hot_4k_pct": 80.29,
+      "after_hot_4k_pct": 91.73,
+      "delta_hot_4k_pp": 11.44,
+      "before_hot_3072_pct": 78.1,
+      "after_hot_3072_pct": 86.86,
+      "delta_hot_3072_pp": 8.76
+    },
+    "edge_unicode_math": {
+      "tokens": 80,
+      "lossless": true,
+      "before_hot_4k_pct": 95.0,
+      "after_hot_4k_pct": 63.75,
+      "delta_hot_4k_pp": -31.25,
+      "before_hot_3072_pct": 95.0,
+      "after_hot_3072_pct": 62.5,
+      "delta_hot_3072_pp": -32.5
+    }
+  },
+  "standard_core_3domain_summary": {
+    "before_hot_4k_pct": 72.06,
+    "after_hot_4k_pct": 84.22,
+    "delta_hot_4k_pp": 12.16,
+    "before_hot_3072_pct": 69.65,
+    "after_hot_3072_pct": 79.68,
+    "delta_hot_3072_pp": 10.03
+  },
+  "parity_fixture_4domain_before": {
+    "korean_tech_chat": {
+      "lossless": true,
+      "tokens": 273,
+      "hot_4k_hits": 202,
+      "hot_4k_hit_pct": 73.99,
+      "hot_3072_hits": 197,
+      "hot_3072_hit_pct": 72.16
+    },
+    "english_gre_reading": {
+      "lossless": true,
+      "tokens": 210,
+      "hot_4k_hits": 128,
+      "hot_4k_hit_pct": 60.95,
+      "hot_3072_hits": 121,
+      "hot_3072_hit_pct": 57.62
+    },
+    "c_verilog_rtl": {
+      "lossless": true,
+      "tokens": 485,
+      "hot_4k_hits": 388,
+      "hot_4k_hit_pct": 80.0,
+      "hot_3072_hits": 379,
+      "hot_3072_hit_pct": 78.14
+    },
+    "edge_unicode_math": {
+      "lossless": true,
+      "tokens": 219,
+      "hot_4k_hits": 211,
+      "hot_4k_hit_pct": 96.35,
+      "hot_3072_hits": 211,
+      "hot_3072_hit_pct": 96.35
+    }
+  },
+  "parity_fixture_4domain_after": {
+    "korean_tech_chat": {
+      "lossless": true,
+      "tokens": 273,
+      "hot_4k_hits": 229,
+      "hot_4k_hit_pct": 83.88,
+      "hot_3072_hits": 217,
+      "hot_3072_hit_pct": 79.49
+    },
+    "english_gre_reading": {
+      "lossless": true,
+      "tokens": 210,
+      "hot_4k_hits": 139,
+      "hot_4k_hit_pct": 66.19,
+      "hot_3072_hits": 130,
+      "hot_3072_hit_pct": 61.9
+    },
+    "c_verilog_rtl": {
+      "lossless": true,
+      "tokens": 485,
+      "hot_4k_hits": 442,
+      "hot_4k_hit_pct": 91.13,
+      "hot_3072_hits": 419,
+      "hot_3072_hit_pct": 86.39
+    },
+    "edge_unicode_math": {
+      "lossless": true,
+      "tokens": 219,
+      "hot_4k_hits": 120,
+      "hot_4k_hit_pct": 54.79,
+      "hot_3072_hits": 118,
+      "hot_3072_hit_pct": 53.88
+    }
+  },
+  "heldout_generalization_comparison": {
+    "heldout_korean": {
+      "tokens": 135,
+      "lossless": true,
+      "before_hot_4k_pct": 51.11,
+      "after_hot_4k_pct": 78.52,
+      "delta_hot_4k_pp": 27.41,
+      "before_hot_3072_pct": 48.15,
+      "after_hot_3072_pct": 77.04,
+      "delta_hot_3072_pp": 28.89
+    },
+    "heldout_en_gre": {
+      "tokens": 89,
+      "lossless": true,
+      "before_hot_4k_pct": 49.44,
+      "after_hot_4k_pct": 56.18,
+      "delta_hot_4k_pp": 6.74,
+      "before_hot_3072_pct": 47.19,
+      "after_hot_3072_pct": 50.56,
+      "delta_hot_3072_pp": 3.37
+    },
+    "heldout_code": {
+      "tokens": 250,
+      "lossless": true,
+      "before_hot_4k_pct": 82.0,
+      "after_hot_4k_pct": 90.8,
+      "delta_hot_4k_pp": 8.8,
+      "before_hot_3072_pct": 79.2,
+      "after_hot_3072_pct": 82.8,
+      "delta_hot_3072_pp": 3.6
+    }
+  },
+  "heldout_overall_summary": {
+    "before_hot_4k_pct": 67.09,
+    "after_hot_4k_pct": 80.8,
+    "delta_hot_4k_pp": 13.71,
+    "before_hot_3072_pct": 64.35,
+    "after_hot_3072_pct": 75.11,
+    "delta_hot_3072_pp": 10.76
+  },
+  "vocab_bin": {
+    "source": "/home/khwl/Desktop/KHWL_2026/TritLine/runs/v03_prep/pruned_exaone4_48k_recal/pruned_tokenizer.json",
+    "output": "/home/khwl/Desktop/KHWL_2026/TritLine/runs/v03_prep/pruned_exaone4_48k_recal/vocab.bin",
+    "total_bytes": 1151936,
+    "total_kib": 1124.94,
+    "total_mib": 1.0986,
+    "vocab_size": 49152,
+    "num_merges": 48534,
+    "num_added_tokens": 362,
+    "pieces_blob_bytes": 321227,
+    "bos_id": 1,
+    "eos_id": 4,
+    "pad_id": 0,
+    "unk_id": 3,
+    "eot_id": 4,
+    "alt_eos_id": 2,
+    "flags": 1
+  },
+  "parity_fixture": {
+    "fixture_path": "/home/khwl/Desktop/KHWL_2026/TritLine/runs/v03_prep/pruned_exaone4_48k_recal/tokenizer_parity_fixture.bin",
+    "num_cases": 4,
+    "cases": [
+      {
+        "name": "korean_tech_chat",
+        "input_bytes": 861,
+        "num_tokens": 273,
+        "lossless_roundtrip": true
+      },
+      {
+        "name": "english_gre_reading",
+        "input_bytes": 989,
+        "num_tokens": 210,
+        "lossless_roundtrip": true
+      },
+      {
+        "name": "c_verilog_rtl",
+        "input_bytes": 1055,
+        "num_tokens": 485,
+        "lossless_roundtrip": true
+      },
+      {
+        "name": "edge_unicode_math",
+        "input_bytes": 326,
+        "num_tokens": 219,
+        "lossless_roundtrip": true
+      }
+    ]
+  }
+}

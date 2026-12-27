@@ -1,0 +1,46 @@
+# Recall ablation: 12:0 Pure GLA (no SlidingWindowGQA layers, zero KV cache)
+model:
+  model_name: minicore-v0.1-pure-gla
+  vocab_size: 50304
+  d_model: 768
+  n_layers: 12
+  n_heads: 12
+  n_kv_heads: 4
+  window_size: 2048
+  max_seq_len: 2048
+  rope_theta: 10000.0
+  layer_pattern: ["gla"]
+  n_blocks: 64
+  block_size: 128
+  top_k: 8
+  dense_ffn: false
+  dense_d_ff: 1024
+  use_bitlinear: true
+  aux_loss_coef: 0.01
+  norm_eps: 1.0e-6
+  gla_decay_bias_init: 2.5
+  gla_state_update: gla
+  enable_pkm: false
+  tie_embeddings: true
+  enforce_hardware_alignment: true
+  gla_state_bytes: 2
+  kv_cache_bytes: 1
+  packing_mode: 5trit
+
+train:
+  seed: 42
+  seq_len: 512
+  batch_size: 8
+  grad_accum_steps: 4
+  max_steps: 5000
+  lr: 1.5e-3
+  min_lr: 1.5e-4
+  warmup_steps: 200
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  log_interval: 10
+  eval_interval: 250
+  eval_batches: 20
+  save_interval: 1000

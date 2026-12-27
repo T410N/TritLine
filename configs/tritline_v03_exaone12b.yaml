@@ -1,0 +1,82 @@
+# TritLine-v0.3 Production Target (EXAONE 4.0 1.2B Surgical Base)
+# Fits inside Intel Core Ultra 7 255H 24 MiB L3 Smart Cache:
+#   L3 State (23 GLA FP16 = 5.75 MiB + 7 GQA INT8 W=1024 = 7.00 MiB = 12.75 MiB)
+#   + Tier 0 Shared Spine (d_shared=256, 2.0 bpw = 7.50 MiB) = 20.25 MiB <= 22.0 MiB
+model:
+  model_name: tritline-v0.3-exaone12b
+  vocab_size: 49152
+  hot_vocab_size: 4096
+  hot_conf_threshold: 0.85
+  expected_hot_hit_rate: 0.85
+
+  d_model: 2048
+  n_layers: 30
+  n_heads: 32
+  n_kv_heads: 8
+  window_size: 1024
+  max_seq_len: 2048
+  rope_theta: 1000000.0
+  rope_scaling:
+    rope_type: llama3
+    factor: 16.0
+    high_freq_factor: 4.0
+    low_freq_factor: 1.0
+    original_max_position_embeddings: 8192
+  layer_pattern: ["gla", "gla", "gla", "gqa"]
+
+  # EXAONE 4.0 / OLMo-2 QK-Reorder-LN alignment
+  norm_placement: qk_reorder_ln
+  qk_norm: true
+  norm_eps: 1.0e-5
+
+  # Tier 0 L3-Resident Shared Spine (7.50 MiB @ 2.0 bpw)
+  d_shared: 256
+
+  # Tier 1 Sparse Micro-Block FFN (64 x 128 = 8192, Top-8 = 1024 active)
+  n_blocks: 64
+  block_size: 128
+  top_k: 8
+  dense_ffn: false
+  ffn_dispatch: vectorized
+
+  # Loss-Free Dynamic Bias Load Balancing
+  load_balance_mode: bias
+  router_bias_gamma: 1.0e-3
+  router_bias_clamp: 5.0
+  aux_loss_coef: 0.0
+
+  # Tier 2 RAM-Resident PKM at layer 15 (512^2 = 262,144 slots = 512 MiB INT8, 64 KiB/tok)
+  use_pkm: true
+  pkm_layer_idx: 15
+  pkm_n_keys: 512
+  pkm_heads: 4
+  pkm_key_dim: 128
+  pkm_sub_topk: 32
+  pkm_top_k: 32
+  pkm_lr_mult: 5.0
+  pkm_init_mode: zero_values
+
+  # Quantization & RTX 3090 QAT Annealing
+  use_bitlinear: true
+  bitlinear_alpha: 1.0
+  gla_decay_bias_init: 2.5
+  gla_state_update: gla
+  gradient_checkpointing: true
+  tie_embeddings: true
+  enforce_hardware_alignment: true
+  gla_state_bytes: 2
+  kv_cache_bytes: 1
+  packing_mode: 5trit
+
+train:
+  seed: 42
+  seq_len: 1024
+  batch_size: 2
+  grad_accum_steps: 16
+  lr: 3.0e-4
+  min_lr: 3.0e-5
+  warmup_steps: 200
+  weight_decay: 0.05
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0

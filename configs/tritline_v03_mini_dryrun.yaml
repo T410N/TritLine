@@ -1,0 +1,66 @@
+# TritLine-v0.3 Mini Dry-Run Config (CPU surgical pipeline verification on 255H)
+model:
+  model_name: tritline-v0.3-mini-dryrun
+  vocab_size: 512
+  hot_vocab_size: 128
+  hot_conf_threshold: 0.85
+  expected_hot_hit_rate: 0.85
+
+  d_model: 128
+  n_layers: 4
+  n_heads: 4
+  n_kv_heads: 2
+  window_size: 32
+  max_seq_len: 128
+  rope_theta: 10000.0
+  layer_pattern: ["gla", "gla", "gla", "gqa"]
+
+  norm_placement: qk_reorder_ln
+  qk_norm: true
+  norm_eps: 1.0e-5
+
+  d_shared: 64
+  n_blocks: 8
+  block_size: 64
+  top_k: 2
+  dense_ffn: false
+  ffn_dispatch: vectorized
+
+  load_balance_mode: bias
+  router_bias_gamma: 0.02
+  router_bias_clamp: 5.0
+  aux_loss_coef: 0.0
+
+  use_pkm: true
+  pkm_layer_idx: 2
+  pkm_n_keys: 16
+  pkm_heads: 2
+  pkm_key_dim: 32
+  pkm_sub_topk: 4
+  pkm_top_k: 8
+  pkm_lr_mult: 5.0
+  pkm_init_mode: zero_values
+
+  use_bitlinear: true
+  bitlinear_alpha: 1.0
+  gla_decay_bias_init: 2.5
+  gla_state_update: gla
+  gradient_checkpointing: false
+  tie_embeddings: true
+  enforce_hardware_alignment: true
+  gla_state_bytes: 2
+  kv_cache_bytes: 1
+  packing_mode: 5trit
+
+train:
+  seed: 42
+  seq_len: 32
+  batch_size: 2
+  grad_accum_steps: 1
+  lr: 1.0e-3
+  min_lr: 1.0e-4
+  warmup_steps: 2
+  weight_decay: 0.05
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0

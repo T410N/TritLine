@@ -1,0 +1,68 @@
+# MiniCore-v0.2-B: Full 3-Tier Hierarchy
+# Tier 0 L3 Shared Spine (256, 2.0 bpw) + Tier 1 Sparse (top_k=6, 1.6 bpw) + Loss-Free Bias
+# + Tier 2 RAM-Resident O(sqrt(N)) Product Key Memory (65,536 slots, INT8 values, 24.0 KiB/tok)
+model:
+  model_name: minicore-v0.2-full-pkm
+  vocab_size: 50304
+  d_model: 768
+  n_layers: 12
+  n_heads: 12
+  n_kv_heads: 4
+  window_size: 2048
+  max_seq_len: 2048
+  rope_theta: 10000.0
+  layer_pattern: ["gla", "gla", "gla", "gqa"]
+
+  # Tier 0 L3-Resident Shared Spine (1.58-bit Ternary, 2.0 bpw -> 1.125 MiB)
+  d_shared: 256
+
+  # Tier 1 Sparse Micro-Block FFN (Iso-Active: 256 + 6*128 = 1024)
+  n_blocks: 64
+  block_size: 128
+  top_k: 6
+  dense_ffn: false
+  dense_d_ff: 1024
+
+  # Loss-Free Dynamic Bias Load Balancing (aux_loss == 0.0)
+  load_balance_mode: bias
+  router_bias_gamma: 0.02
+  router_bias_clamp: 5.0
+  aux_loss_coef: 0.0
+
+  # Tier 2 RAM-Resident Product Key Memory at layer_idx = n_layers // 2 = 6
+  use_pkm: true
+  pkm_layer_idx: 6
+  pkm_n_keys: 256
+  pkm_heads: 4
+  pkm_key_dim: 128
+  pkm_sub_topk: 32
+  pkm_top_k: 32
+  pkm_lr_mult: 5.0
+
+  use_bitlinear: true
+  norm_eps: 1.0e-6
+  gla_decay_bias_init: 2.5
+  gla_state_update: gla
+  tie_embeddings: true
+  enforce_hardware_alignment: true
+  gla_state_bytes: 2
+  kv_cache_bytes: 1
+  packing_mode: 5trit
+
+train:
+  seed: 42
+  seq_len: 512
+  batch_size: 8
+  grad_accum_steps: 4
+  max_steps: 5000
+  lr: 1.5e-3
+  min_lr: 1.5e-4
+  warmup_steps: 200
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  log_interval: 10
+  eval_interval: 250
+  eval_batches: 20
+  save_interval: 1000
