@@ -17,6 +17,7 @@ constexpr uint8_t TOKEN_FLAG_SPECIAL = 1u << 1;
 
 constexpr uint32_t VOCAB_FLAG_USE_REGEX        = 1u << 0;
 constexpr uint32_t VOCAB_FLAG_ADD_PREFIX_SPACE = 1u << 1;
+constexpr uint32_t VOCAB_FLAG_QWEN2_REGEX      = 1u << 2;
 
 struct VocabHeader {
     char     magic[8];

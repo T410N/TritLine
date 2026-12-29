@@ -126,9 +126,26 @@ bool MiniCoreEngine::load(const std::string& trit_path, bool keep_scalar_ref) {
     if (!file_.load(trit_path)) return false;
     cfg_ = file_.header();
 
-    head_dim_ = static_cast<int>(cfg_.d_model / cfg_.n_heads);
-    kv_dim_ = static_cast<int>(cfg_.n_kv_heads * head_dim_);
-    n_rep_ = static_cast<int>(cfg_.n_heads / cfg_.n_kv_heads);
+    gqa_n_heads_ = static_cast<int>(cfg_.n_heads);
+    gqa_head_dim_ = static_cast<int>(cfg_.d_model / cfg_.n_heads);
+    gla_n_heads_ = gqa_n_heads_;
+    if (cfg_.has_mixed_head_dim() && cfg_.encoded_gla_n_heads() > 0) {
+        gla_n_heads_ = static_cast<int>(cfg_.encoded_gla_n_heads());
+    } else {
+        // Also auto-detect GLA head count from the first GLA layer's decay_proj.bias shape
+        for (uint32_t i = 0; i < cfg_.n_layers; ++i) {
+            if (((cfg_.layer_mask >> i) & 1u) == 0) {
+                std::string decay_b_name = "blocks." + std::to_string(i) + ".mixer.decay_proj.bias";
+                if (file_.has_tensor(decay_b_name)) {
+                    gla_n_heads_ = static_cast<int>(file_.get_tensor(decay_b_name).desc->shape[0]);
+                }
+                break;
+            }
+        }
+    }
+    gla_head_dim_ = static_cast<int>(cfg_.d_model / gla_n_heads_);
+    kv_dim_ = static_cast<int>(cfg_.n_kv_heads * gqa_head_dim_);
+    n_rep_ = static_cast<int>(gqa_n_heads_ / cfg_.n_kv_heads);
 
     // Detect v0.2 (pre_ln) vs v0.3 (qk_reorder_ln + qk_norm) cleanly from header flags + tensor layout
     is_qk_reorder_ln_ = cfg_.is_qk_reorder_ln() ||
@@ -156,14 +173,14 @@ bool MiniCoreEngine::load(const std::string& trit_path, bool keep_scalar_ref) {
     }
     norm_f_w_ = file_.get_tensor("norm_f.weight").as_fp32();
 
-    // Load exact RoPE inverse frequencies (supports llama3 RoPE scaling in v0.3 EXAONE-4.0)
-    rope_inv_freq_.resize(head_dim_ / 2);
+    // Load exact RoPE inverse frequencies for GQA head_dim (supports llama3 RoPE scaling in v0.3)
+    rope_inv_freq_.resize(gqa_head_dim_ / 2);
     if (file_.has_tensor("rope.inv_freq")) {
         auto rope_tv = file_.get_tensor("rope.inv_freq");
-        std::memcpy(rope_inv_freq_.data(), rope_tv.as_fp32(), static_cast<size_t>(head_dim_ / 2) * sizeof(float));
+        std::memcpy(rope_inv_freq_.data(), rope_tv.as_fp32(), static_cast<size_t>(gqa_head_dim_ / 2) * sizeof(float));
     } else {
-        for (int j = 0; j < head_dim_ / 2; ++j) {
-            rope_inv_freq_[j] = 1.0f / std::pow(cfg_.rope_theta, static_cast<float>(2 * j) / static_cast<float>(head_dim_));
+        for (int j = 0; j < gqa_head_dim_ / 2; ++j) {
+            rope_inv_freq_[j] = 1.0f / std::pow(cfg_.rope_theta, static_cast<float>(2 * j) / static_cast<float>(gqa_head_dim_));
         }
     }
 
@@ -241,16 +258,16 @@ bool MiniCoreEngine::load(const std::string& trit_path, bool keep_scalar_ref) {
             lw.pkm_values_scales = val_tv.scales;
         }
 
-        // Allocate runtime state arena
+        // Allocate runtime state arena (supports mixed GLA/GQA head_dim)
         LayerRuntimeState& st = states_[i];
         st.is_gqa = lw.is_gqa;
         st.pos = 0;
         if (lw.is_gqa) {
-            size_t kv_sz = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.window_size * head_dim_;
+            size_t kv_sz = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.window_size * gqa_head_dim_;
             st.k_cache.assign(kv_sz, 0.0f);
             st.v_cache.assign(kv_sz, 0.0f);
         } else {
-            size_t gla_sz = static_cast<size_t>(cfg_.n_heads) * head_dim_ * head_dim_;
+            size_t gla_sz = static_cast<size_t>(gla_n_heads_) * gla_head_dim_ * gla_head_dim_;
             st.gla_state.assign(gla_sz, 0.0f);
         }
     }
@@ -267,9 +284,10 @@ bool MiniCoreEngine::load(const std::string& trit_path, bool keep_scalar_ref) {
     attn_out_.resize(D);
     attn_norm_.resize(D);
     mixer_out_.resize(D);
-    decay_logits_.resize(cfg_.n_heads);
+    decay_logits_.resize(gla_n_heads_);
     router_logits_.resize(cfg_.n_blocks);
     router_probs_.resize(cfg_.n_blocks);
+    router_cands_.resize(cfg_.n_blocks);
     ffn_out_.resize(D);
     spine_h_.resize(std::max<uint32_t>(1, cfg_.d_shared));
     spine_out_.resize(D);
@@ -293,7 +311,7 @@ bool MiniCoreEngine::load(const std::string& trit_path, bool keep_scalar_ref) {
     lut2_sh_.resize(std::max<uint32_t>(1, cfg_.d_shared / 2));
     lut3_d_.resize(D_pad3 / 3);
     lut3_blk_.resize(cfg_.top_k * (B_pad3 / 3));
-    gqa_scores_.resize(cfg_.n_heads * cfg_.window_size);
+    gqa_scores_.resize(static_cast<size_t>(gqa_n_heads_) * cfg_.window_size);
 
     return true;
 }
@@ -326,9 +344,9 @@ int MiniCoreEngine::num_gqa_layers() const {
 size_t MiniCoreEngine::l3_state_bytes() const {
     // Hardware-contract L3 resident state: GLA FP16 (2B/elem) + SlidingWindowGQA INT8 KV (1B/elem)
     const size_t gla_bytes =
-        static_cast<size_t>(num_gla_layers()) * cfg_.n_heads * head_dim_ * head_dim_ * 2ULL;
+        static_cast<size_t>(num_gla_layers()) * gla_n_heads_ * gla_head_dim_ * gla_head_dim_ * 2ULL;
     const size_t gqa_bytes =
-        static_cast<size_t>(num_gqa_layers()) * 2ULL * cfg_.n_kv_heads * cfg_.window_size * head_dim_ * 1ULL;
+        static_cast<size_t>(num_gqa_layers()) * 2ULL * cfg_.n_kv_heads * cfg_.window_size * gqa_head_dim_ * 1ULL;
     return gla_bytes + gqa_bytes;
 }
 
@@ -361,7 +379,7 @@ size_t MiniCoreEngine::mixers_dram_bytes_per_tok() const {
         total += lw.v_proj.idx_bytes + lw.v_proj.sign_bytes;
         total += lw.o_proj.idx_bytes + lw.o_proj.sign_bytes;
         if (!lw.is_gqa) {
-            total += static_cast<size_t>(cfg_.n_heads) * (cfg_.d_model + 1) * sizeof(float);
+            total += static_cast<size_t>(gla_n_heads_) * (cfg_.d_model + 1) * sizeof(float);
         }
     }
     return total;
@@ -450,7 +468,10 @@ void MiniCoreEngine::step(
     const int G3_B = B_pad3 / 3;
     const int K_top = static_cast<int>(cfg_.top_k);
     const int E = static_cast<int>(cfg_.n_blocks);
-    const int H = static_cast<int>(cfg_.n_heads);
+    const int H_gla = gla_n_heads_;
+    const int HD_gla = gla_head_dim_;
+    const int H_gqa = gqa_n_heads_;
+    const int HD_gqa = gqa_head_dim_;
     const int H_kv = static_cast<int>(cfg_.n_kv_heads);
     const int W_win = static_cast<int>(cfg_.window_size);
     const bool use_avx2 = (backend == KernelBackend::AVX2);
@@ -520,96 +541,98 @@ void MiniCoreEngine::step(
             }
         });
 
-        // Optional v0.3 EXAONE-4.0 QK-Norm (applied per head BEFORE GLA activation / GQA RoPE)
+        // Optional v0.3 QK-Norm (per-layer head count & head_dim; applied BEFORE GLA act / GQA RoPE)
         if (lw.q_norm_w != nullptr && lw.k_norm_w != nullptr) {
-            const int k_heads = lw.is_gqa ? H_kv : H;
+            const int q_heads = lw.is_gqa ? H_gqa : H_gla;
+            const int k_heads = lw.is_gqa ? H_kv : H_gla;
+            const int cur_hd = lw.is_gqa ? HD_gqa : HD_gla;
             if (use_avx2) {
-                rmsnorm_heads_avx2(q_buf_.data(), lw.q_norm_w, H, head_dim_, cfg_.norm_eps);
-                rmsnorm_heads_avx2(k_buf_.data(), lw.k_norm_w, k_heads, head_dim_, cfg_.norm_eps);
+                rmsnorm_heads_avx2(q_buf_.data(), lw.q_norm_w, q_heads, cur_hd, cfg_.norm_eps);
+                rmsnorm_heads_avx2(k_buf_.data(), lw.k_norm_w, k_heads, cur_hd, cfg_.norm_eps);
             } else {
-                rmsnorm_heads_scalar(q_buf_.data(), lw.q_norm_w, H, head_dim_, cfg_.norm_eps);
-                rmsnorm_heads_scalar(k_buf_.data(), lw.k_norm_w, k_heads, head_dim_, cfg_.norm_eps);
+                rmsnorm_heads_scalar(q_buf_.data(), lw.q_norm_w, q_heads, cur_hd, cfg_.norm_eps);
+                rmsnorm_heads_scalar(k_buf_.data(), lw.k_norm_w, k_heads, cur_hd, cfg_.norm_eps);
             }
         }
 
         if (!lw.is_gqa) {
-            // GLA decay gate + O(1) per-head recurrent state update
-            const size_t decay_bytes = static_cast<size_t>(H) * D * sizeof(float);
+            // GLA decay gate + O(1) per-head recurrent state update (uses H_gla, HD_gla)
+            const size_t decay_bytes = static_cast<size_t>(H_gla) * D * sizeof(float);
             if (decay_bytes >= 64ULL * 1024ULL) {
-                pool.parallel_rows_work(H, 1, decay_bytes, WorkHint::AUTO, [&](int, int r0, int r1) {
-                    if (use_avx2) gemv_fp32_avx2(lw.decay_w, mixer_in, lw.decay_b, decay_logits_.data(), H, D, r0, r1);
-                    else gemv_fp32_scalar(lw.decay_w, mixer_in, lw.decay_b, decay_logits_.data(), H, D, r0, r1);
+                pool.parallel_rows_work(H_gla, 1, decay_bytes, WorkHint::AUTO, [&](int, int r0, int r1) {
+                    if (use_avx2) gemv_fp32_avx2(lw.decay_w, mixer_in, lw.decay_b, decay_logits_.data(), H_gla, D, r0, r1);
+                    else gemv_fp32_scalar(lw.decay_w, mixer_in, lw.decay_b, decay_logits_.data(), H_gla, D, r0, r1);
                 });
             } else {
                 if (use_avx2) {
-                    gemv_fp32_avx2(lw.decay_w, mixer_in, lw.decay_b, decay_logits_.data(), H, D, 0, H);
+                    gemv_fp32_avx2(lw.decay_w, mixer_in, lw.decay_b, decay_logits_.data(), H_gla, D, 0, H_gla);
                 } else {
-                    gemv_fp32_scalar(lw.decay_w, mixer_in, lw.decay_b, decay_logits_.data(), H, D, 0, H);
+                    gemv_fp32_scalar(lw.decay_w, mixer_in, lw.decay_b, decay_logits_.data(), H_gla, D, 0, H_gla);
                 }
             }
 
-            const size_t gla_state_bytes = static_cast<size_t>(H) * head_dim_ * head_dim_ * sizeof(float);
-            pool.parallel_rows_work(H, 1, gla_state_bytes, WorkHint::AUTO, [&](int, int h0, int h1) {
+            const size_t gla_state_bytes = static_cast<size_t>(H_gla) * HD_gla * HD_gla * sizeof(float);
+            pool.parallel_rows_work(H_gla, 1, gla_state_bytes, WorkHint::AUTO, [&](int, int h0, int h1) {
                 for (int h = h0; h < h1; ++h) {
-                    float* qh = q_buf_.data() + h * head_dim_;
-                    float* kh = k_buf_.data() + h * head_dim_;
-                    const float* vh = v_buf_.data() + h * head_dim_;
-                    silu_and_l2_norm(qh, head_dim_);
-                    silu_and_l2_norm(kh, head_dim_);
+                    float* qh = q_buf_.data() + h * HD_gla;
+                    float* kh = k_buf_.data() + h * HD_gla;
+                    const float* vh = v_buf_.data() + h * HD_gla;
+                    silu_and_l2_norm(qh, HD_gla);
+                    silu_and_l2_norm(kh, HD_gla);
                     float alpha = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(decay_logits_[h]))));
-                    float* s_h = st.gla_state.data() + static_cast<size_t>(h) * head_dim_ * head_dim_;
-                    float* y_h = attn_out_.data() + h * head_dim_;
+                    float* s_h = st.gla_state.data() + static_cast<size_t>(h) * HD_gla * HD_gla;
+                    float* y_h = attn_out_.data() + h * HD_gla;
                     if (use_avx2) {
-                        gla_head_step_avx2(s_h, qh, kh, vh, alpha, y_h, head_dim_);
+                        gla_head_step_avx2(s_h, qh, kh, vh, alpha, y_h, HD_gla);
                     } else {
-                        gla_head_step_scalar(s_h, qh, kh, vh, alpha, y_h, head_dim_);
+                        gla_head_step_scalar(s_h, qh, kh, vh, alpha, y_h, HD_gla);
                     }
                 }
             });
             st.pos += 1;
         } else {
-            // SlidingWindowGQA: RoPE + ring-buffer update + causal sliding-window attention
+            // SlidingWindowGQA: RoPE + ring-buffer update + causal sliding-window attention (uses H_gqa, HD_gqa)
             const int pos = st.pos;
-            for (int h = 0; h < H; ++h) {
-                apply_rope_head(q_buf_.data() + h * head_dim_, head_dim_, pos, rope_inv_freq_.data());
+            for (int h = 0; h < H_gqa; ++h) {
+                apply_rope_head(q_buf_.data() + h * HD_gqa, HD_gqa, pos, rope_inv_freq_.data());
             }
             const int slot = pos % W_win;
             for (int kvh = 0; kvh < H_kv; ++kvh) {
-                apply_rope_head(k_buf_.data() + kvh * head_dim_, head_dim_, pos, rope_inv_freq_.data());
-                float* kc_dst = st.k_cache.data() + (static_cast<size_t>(kvh) * W_win + slot) * head_dim_;
-                float* vc_dst = st.v_cache.data() + (static_cast<size_t>(kvh) * W_win + slot) * head_dim_;
-                std::memcpy(kc_dst, k_buf_.data() + kvh * head_dim_, static_cast<size_t>(head_dim_) * sizeof(float));
-                std::memcpy(vc_dst, v_buf_.data() + kvh * head_dim_, static_cast<size_t>(head_dim_) * sizeof(float));
+                apply_rope_head(k_buf_.data() + kvh * HD_gqa, HD_gqa, pos, rope_inv_freq_.data());
+                float* kc_dst = st.k_cache.data() + (static_cast<size_t>(kvh) * W_win + slot) * HD_gqa;
+                float* vc_dst = st.v_cache.data() + (static_cast<size_t>(kvh) * W_win + slot) * HD_gqa;
+                std::memcpy(kc_dst, k_buf_.data() + kvh * HD_gqa, static_cast<size_t>(HD_gqa) * sizeof(float));
+                std::memcpy(vc_dst, v_buf_.data() + kvh * HD_gqa, static_cast<size_t>(HD_gqa) * sizeof(float));
             }
             st.pos = pos + 1;
             const int valid_len = std::min(st.pos, W_win);
-            const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(head_dim_));
-            const size_t gqa_kv_bytes = static_cast<size_t>(H_kv) * valid_len * head_dim_ * sizeof(float) * 2;
+            const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(HD_gqa));
+            const size_t gqa_kv_bytes = static_cast<size_t>(H_kv) * valid_len * HD_gqa * sizeof(float) * 2;
 
-            pool.parallel_rows_work(H, 1, gqa_kv_bytes, WorkHint::AUTO, [&](int, int h0, int h1) {
+            pool.parallel_rows_work(H_gqa, 1, gqa_kv_bytes, WorkHint::AUTO, [&](int, int h0, int h1) {
                 for (int h = h0; h < h1; ++h) {
                     const int kvh = h / n_rep_;
-                    const float* qh = q_buf_.data() + h * head_dim_;
-                    const float* kc = st.k_cache.data() + static_cast<size_t>(kvh) * W_win * head_dim_;
-                    const float* vc = st.v_cache.data() + static_cast<size_t>(kvh) * W_win * head_dim_;
+                    const float* qh = q_buf_.data() + h * HD_gqa;
+                    const float* kc = st.k_cache.data() + static_cast<size_t>(kvh) * W_win * HD_gqa;
+                    const float* vc = st.v_cache.data() + static_cast<size_t>(kvh) * W_win * HD_gqa;
                     float* scores = gqa_scores_.data() + static_cast<size_t>(h) * W_win;
 
                     for (int s = 0; s < valid_len; ++s) {
-                        const float* ks = kc + static_cast<size_t>(s) * head_dim_;
+                        const float* ks = kc + static_cast<size_t>(s) * HD_gqa;
                         double dot = 0.0;
-                        for (int d = 0; d < head_dim_; ++d) {
+                        for (int d = 0; d < HD_gqa; ++d) {
                             dot += static_cast<double>(qh[d]) * static_cast<double>(ks[d]);
                         }
                         scores[s] = static_cast<float>(dot * static_cast<double>(inv_sqrt_hd));
                     }
                     softmax_inplace(scores, valid_len);
 
-                    float* yh = attn_out_.data() + h * head_dim_;
-                    for (int d = 0; d < head_dim_; ++d) {
+                    float* yh = attn_out_.data() + h * HD_gqa;
+                    for (int d = 0; d < HD_gqa; ++d) {
                         double acc = 0.0;
                         for (int s = 0; s < valid_len; ++s) {
                             acc += static_cast<double>(scores[s]) *
-                                   static_cast<double>(vc[static_cast<size_t>(s) * head_dim_ + d]);
+                                   static_cast<double>(vc[static_cast<size_t>(s) * HD_gqa + d]);
                         }
                         yh[d] = static_cast<float>(acc);
                     }
@@ -717,13 +740,7 @@ void MiniCoreEngine::step(
         softmax_inplace(router_probs_.data(), E);
 
         // Select Top-K using (logits + router_bias) in bias mode, gate strictly with unbiased softmax(logits)
-        std::pair<float, int> cand[64];
-        std::vector<std::pair<float, int>> cand_vec;
-        std::pair<float, int>* cptr = cand;
-        if (E > 64) {
-            cand_vec.resize(E);
-            cptr = cand_vec.data();
-        }
+        std::pair<float, int>* cptr = router_cands_.data();
         for (int e = 0; e < E; ++e) {
             float sel = router_logits_[e] + (lw.router_bias ? lw.router_bias[e] : 0.0f);
             cptr[e] = {sel, e};

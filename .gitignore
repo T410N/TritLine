@@ -41,4 +41,14 @@ runs/v03_12b/*
 !runs/v03_12b/*.txt
 !runs/v03_12b/*.json
 
+# Exception 3: Lightweight Qwen3-1.7B B3 48K lossless tokenizer artifacts for Elice A100
+!runs/qwen3_b3/
+runs/qwen3_b3/*
+!runs/qwen3_b3/pruned_qwen3_48k/
+!runs/qwen3_b3/pruned_qwen3_48k/vocab_map.json
+!runs/qwen3_b3/pruned_qwen3_48k/pruned_tokenizer.json
+!runs/qwen3_b3/pruned_qwen3_48k/vocab.bin
+!runs/qwen3_b3/pruned_qwen3_48k/tokenizer_parity_fixture.bin
+!runs/qwen3_b3/pruned_qwen3_48k/*.json
+
 !runs/factkb_comparison.json

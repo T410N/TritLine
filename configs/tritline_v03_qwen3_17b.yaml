@@ -1,0 +1,83 @@
+# TritLine-v0.3 Qwen3-1.7B B3 Production Target (100% Apache 2.0 Single Line)
+# Fits inside Intel Core Ultra 7 255H 24 MiB L3 Smart Cache (with room for INT4 Hot-4K lm_head!):
+#   L3 State (24 GLA 32Hx64 FP16 = 6.00 MiB + 4 GQA 8KVx128 INT8 W=1024 = 8.00 MiB = 14.00 MiB)
+#   + Tier 0 Shared Spine (28L, d_shared=128, 2.0 bpw = 3.50 MiB) = 17.50 MiB (17.625 MiB w/ scales <= 22.0 MiB)
+#   + INT4 Hot-4K lm_head (4.02 MiB) = 21.52 MiB (21.64 MiB w/ scales <= 22.0 MiB)
+model:
+  model_name: tritline-v0.3-qwen3-17b
+  vocab_size: 49152
+  hot_vocab_size: 4096
+  hot_conf_threshold: 0.85
+  expected_hot_hit_rate: 0.85
+
+  d_model: 2048
+  n_layers: 28
+  # 6:1 Hybrid (24 GLA + 4 SlidingWindowGQA at indices [6, 13, 20, 27])
+  layer_pattern: ["gla", "gla", "gla", "gla", "gla", "gla", "gqa"]
+  # Mixed head_dim: GQA matches Qwen3-1.7B (16Q/8KV x 128), GLA uses L3-optimal (32H x 64)
+  n_heads: 16
+  n_kv_heads: 8
+  gqa_head_dim: 128
+  gla_n_heads: 32
+  gla_head_dim: 64
+  window_size: 1024
+  max_seq_len: 4096
+  rope_theta: 1000000.0
+  rope_scaling: null
+
+  # 1:1 Qwen3-1.7B Norm Alignment (Pre-LN + per-head QK-Norm, no GQA sub_ln)
+  norm_placement: pre_ln
+  qk_norm: true
+  gqa_sub_ln: false
+  norm_eps: 1.0e-6
+
+  # Exact lossless split of Qwen3-1.7B SwiGLU intermediate_size=6144:
+  # Tier 0 L3-Resident Shared Spine (128, 3.50 MiB @ 2.0 bpw) + Tier 1 Sparse (47 x 128 = 6016)
+  d_shared: 128
+  n_blocks: 47
+  block_size: 128
+  top_k: 8
+  dense_ffn: false
+  ffn_dispatch: vectorized
+
+  # Loss-Free Dynamic Bias Load Balancing
+  load_balance_mode: bias
+  router_bias_gamma: 1.0e-3
+  router_bias_clamp: 5.0
+  aux_loss_coef: 0.0
+
+  # Tier 2 RAM-Resident PKM at layer 14 (512^2 = 262,144 slots = 512 MiB INT8, 64 KiB/tok)
+  use_pkm: true
+  pkm_layer_idx: 14
+  pkm_n_keys: 512
+  pkm_heads: 4
+  pkm_key_dim: 128
+  pkm_sub_topk: 32
+  pkm_top_k: 32
+  pkm_lr_mult: 5.0
+  pkm_init_mode: zero_values
+
+  # Quantization, Untied lm_head (protects tok_emb from INT4 Hot-4K), & A100 80GB Defaults
+  use_bitlinear: true
+  bitlinear_alpha: 1.0
+  gla_decay_bias_init: 2.5
+  gla_state_update: gla
+  gradient_checkpointing: false
+  tie_embeddings: false
+  enforce_hardware_alignment: true
+  gla_state_bytes: 2
+  kv_cache_bytes: 1
+  packing_mode: 5trit
+
+train:
+  seed: 42
+  seq_len: 2048
+  batch_size: 8
+  grad_accum_steps: 4
+  lr: 3.0e-4
+  min_lr: 3.0e-5
+  warmup_steps: 200
+  weight_decay: 0.05
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0

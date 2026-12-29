@@ -134,6 +134,10 @@ public:
     int hot_int4_rows() const { return lm_head_hot_int4_rows_; }
     int num_gla_layers() const;
     int num_gqa_layers() const;
+    int gla_n_heads() const { return gla_n_heads_; }
+    int gla_head_dim() const { return gla_head_dim_; }
+    int gqa_n_heads() const { return gqa_n_heads_; }
+    int gqa_head_dim() const { return gqa_head_dim_; }
     int current_pos() const { return states_.empty() ? 0 : states_[0].pos; }
 
     // Execute single-token autoregressive decode step.
@@ -177,7 +181,10 @@ public:
 private:
     TritFile file_;
     TritHeader cfg_{};
-    int head_dim_ = 0;
+    int gqa_n_heads_ = 0;
+    int gqa_head_dim_ = 0;
+    int gla_n_heads_ = 0;
+    int gla_head_dim_ = 0;
     int kv_dim_ = 0;
     int n_rep_ = 1;
     bool is_qk_reorder_ln_ = false;
@@ -208,6 +215,7 @@ private:
     std::vector<float> decay_logits_;
     std::vector<float> router_logits_;
     std::vector<float> router_probs_;
+    std::vector<std::pair<float, int>> router_cands_;
     std::vector<float> ffn_out_;
     std::vector<float> spine_h_;
     std::vector<float> spine_out_;

@@ -612,17 +612,18 @@ void run_m2_full_suite(
     // L3 Working-Set Summary (255H 24.0 MiB Shared L3)
     // -------------------------------------------------------------------------
     const double gla_state_mib =
-        static_cast<double>(engine.num_gla_layers()) * c.n_heads * (c.d_model / c.n_heads) * (c.d_model / c.n_heads) * 2.0 / (1024.0 * 1024.0);
+        static_cast<double>(engine.num_gla_layers()) * engine.gla_n_heads() * engine.gla_head_dim() * engine.gla_head_dim() * 2.0 / (1024.0 * 1024.0);
     const double gqa_kv_mib =
-        static_cast<double>(engine.num_gqa_layers()) * 2.0 * c.n_kv_heads * c.window_size * (c.d_model / c.n_heads) * 1.0 / (1024.0 * 1024.0);
+        static_cast<double>(engine.num_gqa_layers()) * 2.0 * c.n_kv_heads * c.window_size * engine.gqa_head_dim() * 1.0 / (1024.0 * 1024.0);
     const double l3_state_mib = gla_state_mib + gqa_kv_mib;
     const double spine_mib = spine_bytes / (1024.0 * 1024.0);
     std::cout << "\n========================================================================================================\n";
-    std::cout << " 1.2B L3 Smart Cache Working-Set Summary (255H L3 = "
+    std::cout << " L3 Smart Cache Working-Set Summary (255H L3 = "
               << std::fixed << std::setprecision(2) << (topo.primary_l3_kb / 1024.0) << " MiB)\n";
     std::cout << "========================================================================================================\n";
-    std::cout << "  L3 State (23 GLA FP16 + 7 GQA INT8) : " << std::setw(6) << l3_state_mib << " MiB\n";
-    std::cout << "  Tier 0 Shared Spine (30L 2.0 bpw)   : " << std::setw(6) << spine_mib << " MiB\n";
+    std::cout << "  L3 State (" << engine.num_gla_layers() << " GLA FP16 + " << engine.num_gqa_layers()
+              << " GQA INT8) : " << std::setw(6) << l3_state_mib << " MiB\n";
+    std::cout << "  Tier 0 Shared Spine (" << c.n_layers << "L 2.0 bpw)   : " << std::setw(6) << spine_mib << " MiB\n";
     std::cout << "  Core L3 Subtotal (State + Spine)    : " << std::setw(6) << (l3_state_mib + spine_mib) << " MiB\n";
     std::cout << "  + INT8 Hot-4K lm_head (before M2)   : " << std::setw(6) << int8_hot4k_mib
               << " MiB  => Total = " << (l3_state_mib + spine_mib + int8_hot4k_mib) << " MiB (EXCEEDS 24 MiB by +"

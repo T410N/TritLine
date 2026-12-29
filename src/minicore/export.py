@@ -573,6 +573,9 @@ ARCH_FLAG_QK_REORDER_LN = 1 << 0
 ARCH_FLAG_QK_NORM = 1 << 1
 ARCH_FLAG_NO_GQA_SUB_LN = 1 << 2
 ARCH_FLAG_ROPE_INV_FREQ = 1 << 3
+ARCH_FLAG_MIXED_HEAD_DIM = 1 << 4
+ARCH_GLA_HEADS_SHIFT = 16
+ARCH_GLA_HEADS_MASK = 0xFF << ARCH_GLA_HEADS_SHIFT
 
 TIER_CORE_MIXER = 0
 TIER_TIER0_SPINE = 1
@@ -712,6 +715,10 @@ def export_trit_runtime_bundle(
     has_rope_inv_freq = cfg.rope_scaling is not None
     if has_rope_inv_freq:
         arch_flags |= ARCH_FLAG_ROPE_INV_FREQ
+    if cfg.resolved_gla_n_heads != cfg.resolved_gqa_n_heads:
+        if not (1 <= cfg.resolved_gla_n_heads <= 255):
+            raise ValueError(f"TRIT v3 supports gla_n_heads in [1, 255], got {cfg.resolved_gla_n_heads}")
+        arch_flags |= ARCH_FLAG_MIXED_HEAD_DIM | (cfg.resolved_gla_n_heads << ARCH_GLA_HEADS_SHIFT)
 
     hot_v = int(cfg.hot_vocab_size)
     hot_thresh = float(cfg.hot_conf_threshold) if hot_v > 0 else 0.0
@@ -874,7 +881,7 @@ def export_trit_runtime_bundle(
             del hot_q4, hot_s4
         add_fp32("norm_f.weight", TIER_AUX_FP, model.norm_f.weight)
         if has_rope_inv_freq:
-            rope_ref = RotaryEmbedding(cfg.head_dim, theta=cfg.rope_theta, rope_scaling=cfg.rope_scaling)
+            rope_ref = RotaryEmbedding(cfg.resolved_gqa_head_dim, theta=cfg.rope_theta, rope_scaling=cfg.rope_scaling)
             add_fp32("rope.inv_freq", TIER_AUX_FP, rope_ref.inv_freq)
             del rope_ref
 

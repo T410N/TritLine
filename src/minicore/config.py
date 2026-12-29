@@ -24,6 +24,9 @@ class MiniCoreConfig:
     n_layers: int = 12
     n_heads: int = 12
     n_kv_heads: int = 4
+    gla_n_heads: int | None = None
+    gla_head_dim: int | None = None
+    gqa_head_dim: int | None = None
     window_size: int = 2048
     max_seq_len: int = 2048
     rope_theta: float = 10000.0
@@ -131,6 +134,16 @@ class MiniCoreConfig:
             raise ValueError(
                 f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})."
             )
+        if self.resolved_gqa_n_heads * self.resolved_gqa_head_dim != self.d_model:
+            raise ValueError(
+                f"GQA heads * gqa_head_dim ({self.resolved_gqa_n_heads} * {self.resolved_gqa_head_dim}) "
+                f"must equal d_model ({self.d_model})."
+            )
+        if self.resolved_gla_n_heads * self.resolved_gla_head_dim != self.d_model:
+            raise ValueError(
+                f"GLA gla_n_heads * gla_head_dim ({self.resolved_gla_n_heads} * {self.resolved_gla_head_dim}) "
+                f"must equal d_model ({self.d_model})."
+            )
         if not self.layer_pattern:
             raise ValueError("layer_pattern cannot be empty.")
         invalid_layers = set(self.layer_pattern) - {"gla", "gqa"}
@@ -178,14 +191,18 @@ class MiniCoreConfig:
             raise ValueError(
                 f"Hardware invariant violated: d_model={self.d_model} must be a multiple of 64."
             )
-        if self.head_dim % 32 != 0:
+        if self.resolved_gqa_head_dim % 32 != 0:
             raise ValueError(
-                f"Hardware invariant violated: head_dim={self.head_dim} must be a multiple of 32."
+                f"Hardware invariant violated: gqa_head_dim={self.resolved_gqa_head_dim} must be a multiple of 32."
             )
-        if (self.n_kv_heads * self.head_dim) % 64 != 0:
+        if self.resolved_gla_head_dim % 32 != 0:
             raise ValueError(
-                "Hardware invariant violated: n_kv_heads * head_dim "
-                f"({self.n_kv_heads * self.head_dim}) must be a multiple of 64."
+                f"Hardware invariant violated: gla_head_dim={self.resolved_gla_head_dim} must be a multiple of 32."
+            )
+        if (self.n_kv_heads * self.resolved_gqa_head_dim) % 64 != 0:
+            raise ValueError(
+                "Hardware invariant violated: n_kv_heads * gqa_head_dim "
+                f"({self.n_kv_heads * self.resolved_gqa_head_dim}) must be a multiple of 64."
             )
         if self.dense_ffn:
             if self.dense_d_ff % 64 != 0:
@@ -213,8 +230,30 @@ class MiniCoreConfig:
         return self.norm_placement != "qk_reorder_ln"
 
     @property
+    def resolved_gqa_n_heads(self) -> int:
+        return self.n_heads
+
+    @property
+    def resolved_gqa_head_dim(self) -> int:
+        return self.gqa_head_dim if self.gqa_head_dim is not None else (self.d_model // self.n_heads)
+
+    @property
+    def resolved_gla_n_heads(self) -> int:
+        if self.gla_n_heads is not None:
+            return self.gla_n_heads
+        if self.gla_head_dim is not None:
+            return self.d_model // self.gla_head_dim
+        return self.n_heads
+
+    @property
+    def resolved_gla_head_dim(self) -> int:
+        if self.gla_head_dim is not None:
+            return self.gla_head_dim
+        return self.d_model // self.resolved_gla_n_heads
+
+    @property
     def head_dim(self) -> int:
-        return self.d_model // self.n_heads
+        return self.resolved_gqa_head_dim
 
     @property
     def d_ff(self) -> int:
@@ -250,6 +289,10 @@ class MiniCoreConfig:
         normalized = dict(data)
         if "ffn_top_k" in normalized and "top_k" not in normalized:
             normalized["top_k"] = normalized.pop("ffn_top_k")
+        if "n_ffn_blocks" in normalized and "n_blocks" not in normalized:
+            normalized["n_blocks"] = normalized.pop("n_ffn_blocks")
+        if "ffn_block_size" in normalized and "block_size" not in normalized:
+            normalized["block_size"] = normalized.pop("ffn_block_size")
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in normalized.items() if k in valid_fields}
         return cls(**filtered)
@@ -416,15 +459,16 @@ def compute_budget(cfg: MiniCoreConfig) -> MemoryBudgetReport:
     """Compute exact 3-Tier + 2-Stage LM Head hardware footprint from config."""
     n_gla, n_gqa = cfg.layer_counts()
     d = cfg.d_model
-    h = cfg.n_heads
-    hd = cfg.head_dim
-    kv_dim = cfg.n_kv_heads * hd
+    h_gla = cfg.resolved_gla_n_heads
+    hd_gla = cfg.resolved_gla_head_dim
+    hd_gqa = cfg.resolved_gqa_head_dim
+    kv_dim = cfg.n_kv_heads * hd_gqa
 
     embedding_params = cfg.vocab_size * d
     lm_head_params = 0 if cfg.tie_embeddings else cfg.vocab_size * d
 
     gla_bitlinear_per_layer = 4 * d * d
-    gla_decay_per_layer = d * h + h
+    gla_decay_per_layer = d * h_gla + h_gla
     gla_params = n_gla * (gla_bitlinear_per_layer + gla_decay_per_layer)
 
     gqa_bitlinear_per_layer = 2 * d * d + 2 * d * kv_dim
@@ -448,7 +492,9 @@ def compute_budget(cfg: MiniCoreConfig) -> MemoryBudgetReport:
     ffn_active_params = cfg.n_layers * (ffn_tier1_active_per_layer + tier0_spine_per_layer + router_per_layer)
 
     # Norms: per block (2 residual norms + sub_ln on GLA and optionally GQA) + final norm_f + optional qk_norm
-    qk_norm_params = (2 * hd * cfg.n_layers) if cfg.effective_qk_norm else 0
+    qk_norm_params = (
+        (2 * hd_gla * n_gla + 2 * hd_gqa * n_gqa) if cfg.effective_qk_norm else 0
+    )
     n_sub_ln_layers = cfg.n_layers if cfg.effective_gqa_sub_ln else n_gla
     norm_params = (2 * cfg.n_layers + n_sub_ln_layers + 1) * d + qk_norm_params
 
@@ -484,8 +530,8 @@ def compute_budget(cfg: MiniCoreConfig) -> MemoryBudgetReport:
     active_core_params = mixer_params + ffn_active_params + norm_params
 
     # --- Tier 0: L3 Resident State + Shared Spine ---
-    gla_state_bytes = n_gla * h * hd * hd * cfg.gla_state_bytes
-    kv_cache_bytes = n_gqa * 2 * cfg.n_kv_heads * cfg.window_size * hd * cfg.kv_cache_bytes
+    gla_state_bytes = n_gla * h_gla * hd_gla * hd_gla * cfg.gla_state_bytes
+    kv_cache_bytes = n_gqa * 2 * cfg.n_kv_heads * cfg.window_size * hd_gqa * cfg.kv_cache_bytes
     kv_scale_bytes = (
         n_gqa * 2 * cfg.n_kv_heads * cfg.window_size * 2
         if cfg.kv_cache_bytes == 1
@@ -624,11 +670,16 @@ def format_budget_report(target: MiniCoreConfig | MemoryBudgetReport) -> str:
     """Render a human-readable 3-Tier + 2-Stage LM Head hardware budget summary."""
     r = compute_budget(target) if isinstance(target, MiniCoreConfig) else target
     quant_label = f"1.58-bit Ternary (T0:4trit/T1:{r.packing_mode})" if r.use_bitlinear else "FP16 Dense/Control"
+    emb_label = (
+        f"tied emb: {r.embedding_params / 1e6:.2f} M"
+        if r.lm_head_params == 0
+        else f"emb: {r.embedding_params / 1e6:.2f} M + untied lm_head: {r.lm_head_params / 1e6:.2f} M"
+    )
     lines = [
         f"=== Hardware Budget Report: {r.model_name} ({quant_label}) ===",
         f"  Layers               : {r.n_gla_layers} GLA + {r.n_gqa_layers} SlidingGQA"
         + (f" + PKM ({r.pkm_n_slots:,} slots)" if r.use_pkm else ""),
-        f"  Total Params         : {r.total_params / 1e6:7.2f} M (tied emb: {r.embedding_params / 1e6:.2f} M, PKM: {r.pkm_total_params / 1e6:.2f} M)",
+        f"  Total Params         : {r.total_params / 1e6:7.2f} M ({emb_label}, PKM: {r.pkm_total_params / 1e6:.2f} M)",
         f"  Active Core Params   : {r.active_core_params / 1e6:7.2f} M (mixers: {r.mixer_params / 1e6:.2f} M, active FFN: {r.ffn_active_params / 1e6:.2f} M, T0 spine: {r.tier0_spine_params / 1e6:.2f} M)",
         f"  L3 Resident State    : {r.l3_state_mb:7.3f} MiB (GLA FP16: {r.gla_state_mb:.3f} MiB + KV INT8: {r.kv_cache_mb:.3f} MiB)",
         f"  Tier 0 L3 Total      : {r.l3_total_mb:7.3f} MiB (State: {r.l3_state_mb:.3f} MiB + Spine 2.0bpw: {r.tier0_spine_mb:.3f} MiB; +scales: {r.l3_total_with_scales_mb:.3f} MiB)",

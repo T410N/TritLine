@@ -111,6 +111,7 @@ def classify_token_priority(
     orig_id: int,
     special_pieces: set[str],
     base_byte_pieces: set[str],
+    prioritize_hangul: bool = False,
 ) -> tuple[int, int]:
     """Return `(tier_rank, tiebreak_rank)` where SMALLER tuple = HIGHER retention priority.
 
@@ -151,7 +152,8 @@ def classify_token_priority(
             if lower.startswith(stem) or stem == lower:
                 return (2, orig_id)
 
-    # Tier 3: Clean Korean Hangul (AC00-D7A3, 1100-11FF, 3130-318F) or clean ASCII English/code words
+    # Tier 3 (or Tier 2 when prioritize_hangul=True for English/Chinese-heavy vocabs like Qwen3):
+    # Clean Korean Hangul (AC00-D7A3, 1100-11FF, 3130-318F) or clean ASCII English/code words
     has_hangul = any(("\uac00" <= c <= "\ud7a3") or ("\u3130" <= c <= "\u318f") for c in text)
     if has_hangul:
         # Only pure Hangul + optional leading space/punctuation
@@ -160,7 +162,7 @@ def classify_token_priority(
             for c in text
         )
         if only_ko_ascii:
-            return (3, orig_id)
+            return (2 if prioritize_hangul else 3, orig_id)
 
     if text.isascii():
         return (3, orig_id)
@@ -174,6 +176,7 @@ def prune_bbpe_tokenizer(
     out_dir: Path,
     target_vocab: int = 49152,
     hot_vocab_size: int = 4096,
+    prioritize_hangul: bool = False,
 ) -> dict[str, Any]:
     """Prune a BBPE HuggingFace `tokenizer.json` to `target_vocab` with 100% merge closure."""
     with open(src_tok_json, "r", encoding="utf-8") as f:
@@ -224,7 +227,9 @@ def prune_bbpe_tokenizer(
     # Score every token for retention priority
     scored: list[tuple[tuple[int, int], str, int]] = []
     for piece, oid in piece_to_orig_id.items():
-        prio = classify_token_priority(piece, oid, special_pieces, base_byte_pieces)
+        prio = classify_token_priority(
+            piece, oid, special_pieces, base_byte_pieces, prioritize_hangul=prioritize_hangul
+        )
         scored.append((prio, piece, oid))
     scored.sort(key=lambda item: item[0])
 
@@ -271,7 +276,11 @@ def prune_bbpe_tokenizer(
                 if dep not in retained_set:
                     retained_set.add(dep)
                     dep_tier = classify_token_priority(
-                        dep, piece_to_orig_id[dep], special_pieces, base_byte_pieces
+                        dep,
+                        piece_to_orig_id[dep],
+                        special_pieces,
+                        base_byte_pieces,
+                        prioritize_hangul=prioritize_hangul,
                     )[0]
                     tier_counts[dep_tier] = tier_counts.get(dep_tier, 0) + 1
 
@@ -305,14 +314,12 @@ def prune_bbpe_tokenizer(
         old_to_new[str(oid)] = new_id
         new_to_old.append(oid)
 
-    # Rebuild pruned tokenizer.json cleanly
+    # Rebuild pruned tokenizer.json cleanly.
+    # Register every retained token (including added_tokens) inside model.vocab so Rust
+    # HuggingFace `tokenizers` honors exact re-indexed IDs (e.g. Hot-4K pinned controls)
+    # instead of silently appending added_tokens past len(model.vocab).
     pruned_data = json.loads(json.dumps(data))
-    # Only tokens in original model.vocab go into model.vocab; added_tokens get remapped IDs
-    orig_added_contents = {t["content"] for t in added_tokens}
-    pruned_vocab: dict[str, int] = {}
-    for piece, new_id in new_piece_to_id.items():
-        if piece in orig_vocab or piece not in orig_added_contents:
-            pruned_vocab[piece] = new_id
+    pruned_vocab: dict[str, int] = dict(new_piece_to_id)
 
     pruned_added: list[dict[str, Any]] = []
     for t in added_tokens:
@@ -321,9 +328,8 @@ def prune_bbpe_tokenizer(
             t_copy = dict(t)
             t_copy["id"] = new_piece_to_id[c]
             pruned_added.append(t_copy)
-            # Ensure added special tokens that were also in vocab stay consistent
-            if c in orig_vocab:
-                pruned_vocab[c] = new_piece_to_id[c]
+            pruned_vocab[c] = new_piece_to_id[c]
+    pruned_added.sort(key=lambda item: int(item["id"]))
 
     pruned_data["model"]["vocab"] = pruned_vocab
     pruned_data["model"]["merges"] = kept_merges_raw
@@ -416,6 +422,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out-dir", type=Path, default=Path("runs/v03_prep/pruned_48k"))
     p.add_argument("--target-vocab", type=int, default=49152)
     p.add_argument("--hot-vocab-size", type=int, default=4096)
+    p.add_argument(
+        "--prioritize-hangul",
+        action="store_true",
+        help="Promote pure Korean Hangul tokens to Tier 2 (essential for English/Chinese-heavy vocabs like Qwen3).",
+    )
     p.add_argument("--offline-mock", action="store_true")
     return p.parse_args()
 
@@ -440,6 +451,7 @@ def main() -> int:
         out_dir=args.out_dir,
         target_vocab=args.target_vocab,
         hot_vocab_size=args.hot_vocab_size,
+        prioritize_hangul=args.prioritize_hangul,
     )
     print(
         f"[prune_vocab] Pruned {res['orig_vocab_size']:,} -> {res['target_vocab_size']:,} "

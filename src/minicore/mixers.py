@@ -84,8 +84,8 @@ class GatedLinearAttention(nn.Module):
     def __init__(self, cfg: MiniCoreConfig) -> None:
         super().__init__()
         self.d_model = cfg.d_model
-        self.n_heads = cfg.n_heads
-        self.head_dim = cfg.head_dim
+        self.n_heads = cfg.resolved_gla_n_heads
+        self.head_dim = cfg.resolved_gla_head_dim
         self.state_update_rule = cfg.gla_state_update
         self.use_qk_norm = cfg.effective_qk_norm
 
@@ -249,10 +249,10 @@ class SlidingWindowGQA(nn.Module):
     def __init__(self, cfg: MiniCoreConfig) -> None:
         super().__init__()
         self.d_model = cfg.d_model
-        self.n_heads = cfg.n_heads
+        self.n_heads = cfg.resolved_gqa_n_heads
         self.n_kv_heads = cfg.n_kv_heads
         self.n_rep = self.n_heads // self.n_kv_heads
-        self.head_dim = cfg.head_dim
+        self.head_dim = cfg.resolved_gqa_head_dim
         self.window_size = cfg.window_size
         self.scale = 1.0 / math.sqrt(self.head_dim)
         self.use_qk_norm = cfg.effective_qk_norm

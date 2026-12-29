@@ -61,12 +61,16 @@ PINNED_CONTROL_TOKENS: tuple[str, ...] = (
     "[|system|]",
     "[|tool|]",
     "<|endoftext|>",
+    "<|im_start|>",
+    "<|im_end|>",
     "<think>",
     "</think>",
     "<tool_call>",
     "</tool_call>",
     "<tool_result>",
     "</tool_result>",
+    "<tool_response>",
+    "</tool_response>",
 )
 
 # ---------------------------------------------------------------------------
@@ -881,17 +885,14 @@ def recalibrate_hot_vocab(
 
     # 5. Emit recalibrated `pruned_tokenizer.json` (EXACT same merges & piece set!)
     recal_data = json.loads(json.dumps(src_data))
-    recal_vocab: dict[str, int] = {}
-    for piece in orig_vocab:
-        recal_vocab[piece] = recal_piece_to_id[piece]
+    recal_vocab: dict[str, int] = dict(recal_piece_to_id)
 
     recal_added: list[dict[str, Any]] = []
     for t in orig_added:
         t_copy = dict(t)
         t_copy["id"] = recal_piece_to_id[t["content"]]
         recal_added.append(t_copy)
-        if t["content"] in orig_vocab:
-            recal_vocab[t["content"]] = t_copy["id"]
+        recal_vocab[t["content"]] = t_copy["id"]
     recal_added.sort(key=lambda item: int(item["id"]))
 
     recal_data["model"]["vocab"] = recal_vocab

@@ -15,10 +15,11 @@ constexpr uint32_t TRIT_VERSION_V3 = 3;
 constexpr size_t TRIT_ALIGN = 128;
 
 enum TritArchFlags : uint32_t {
-    ARCH_FLAG_QK_REORDER_LN = 1u << 0,
-    ARCH_FLAG_QK_NORM       = 1u << 1,
-    ARCH_FLAG_NO_GQA_SUB_LN = 1u << 2,
-    ARCH_FLAG_ROPE_INV_FREQ = 1u << 3,
+    ARCH_FLAG_QK_REORDER_LN  = 1u << 0,
+    ARCH_FLAG_QK_NORM        = 1u << 1,
+    ARCH_FLAG_NO_GQA_SUB_LN  = 1u << 2,
+    ARCH_FLAG_ROPE_INV_FREQ  = 1u << 3,
+    ARCH_FLAG_MIXED_HEAD_DIM = 1u << 4,
 };
 
 enum TritTier : uint32_t {
@@ -73,6 +74,8 @@ struct alignas(8) TritHeader {
     bool has_qk_norm() const { return (arch_flags & ARCH_FLAG_QK_NORM) != 0; }
     bool no_gqa_sub_ln() const { return (arch_flags & ARCH_FLAG_NO_GQA_SUB_LN) != 0; }
     bool has_rope_inv_freq() const { return (arch_flags & ARCH_FLAG_ROPE_INV_FREQ) != 0; }
+    bool has_mixed_head_dim() const { return (arch_flags & ARCH_FLAG_MIXED_HEAD_DIM) != 0; }
+    uint32_t encoded_gla_n_heads() const { return (arch_flags >> 16) & 0xFFu; }
 };
 static_assert(sizeof(TritHeader) == 128, "TritHeader must be exactly 128 bytes");
 

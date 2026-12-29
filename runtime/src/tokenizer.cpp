@@ -526,8 +526,7 @@ void BpeTokenizer::encode_plain_segment(std::string_view seg, std::vector<int32_
         return;
     }
 
-    // Exact GPT-2 / EXAONE-4.0 ByteLevel pre-tokenizer pattern:
-    // 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+    // Pre-tokenize via Qwen2/Qwen3 regex OR GPT-2/EXAONE-4.0 ByteLevel regex
     std::vector<CpSpan> sp;
     decode_utf8_spans(seg, sp);
     const size_t m = sp.size();
@@ -538,6 +537,101 @@ void BpeTokenizer::encode_plain_segment(std::string_view seg, std::vector<int32_
         size_t b1 = sp[end_cp - 1].byte_off + sp[end_cp - 1].byte_len;
         bpe_encode_chunk(seg.substr(b0, b1 - b0), out);
     };
+
+    if ((header_.flags & VOCAB_FLAG_QWEN2_REGEX) != 0) {
+        // Exact Qwen2 / Qwen3 regex:
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+        auto ascii_lower = [](uint32_t cp) -> uint32_t {
+            return (cp >= 'A' && cp <= 'Z') ? (cp + 32u) : cp;
+        };
+        while (i < m) {
+            uint32_t c0 = sp[i].cp;
+
+            // 1. Case-insensitive English contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+            if (c0 == '\'' && i + 1 < m) {
+                uint32_t l1 = ascii_lower(sp[i + 1].cp);
+                if (l1 == 's' || l1 == 't' || l1 == 'm' || l1 == 'd') {
+                    emit_range(i, i + 2);
+                    i += 2;
+                    continue;
+                }
+                if (i + 2 < m) {
+                    uint32_t l2 = ascii_lower(sp[i + 2].cp);
+                    if ((l1 == 'r' && l2 == 'e') ||
+                        (l1 == 'v' && l2 == 'e') ||
+                        (l1 == 'l' && l2 == 'l')) {
+                        emit_range(i, i + 3);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+            if (unicode::is_letter(c0)) {
+                size_t j = i + 1;
+                while (j < m && unicode::is_letter(sp[j].cp)) ++j;
+                emit_range(i, j);
+                i = j;
+                continue;
+            }
+            if (c0 != '\r' && c0 != '\n' && !unicode::is_number(c0) &&
+                i + 1 < m && unicode::is_letter(sp[i + 1].cp)) {
+                size_t j = i + 2;
+                while (j < m && unicode::is_letter(sp[j].cp)) ++j;
+                emit_range(i, j);
+                i = j;
+                continue;
+            }
+
+            // 3. \p{N} (single digit / numeric char)
+            if (unicode::is_number(c0)) {
+                emit_range(i, i + 1);
+                i += 1;
+                continue;
+            }
+
+            // 4. " ?[^\s\p{L}\p{N}]+[\r\n]*"
+            if (c0 == ' ' && i + 1 < m && unicode::is_other(sp[i + 1].cp)) {
+                size_t j = i + 2;
+                while (j < m && unicode::is_other(sp[j].cp)) ++j;
+                while (j < m && (sp[j].cp == '\r' || sp[j].cp == '\n')) ++j;
+                emit_range(i, j);
+                i = j;
+                continue;
+            }
+            if (unicode::is_other(c0)) {
+                size_t j = i + 1;
+                while (j < m && unicode::is_other(sp[j].cp)) ++j;
+                while (j < m && (sp[j].cp == '\r' || sp[j].cp == '\n')) ++j;
+                emit_range(i, j);
+                i = j;
+                continue;
+            }
+
+            // 5. \s*[\r\n]+ | \s+(?!\S) | \s+
+            size_t j = i;
+            size_t last_nl = std::numeric_limits<size_t>::max();
+            while (j < m && unicode::is_whitespace(sp[j].cp)) {
+                if (sp[j].cp == '\r' || sp[j].cp == '\n') last_nl = j;
+                ++j;
+            }
+            if (last_nl != std::numeric_limits<size_t>::max()) {
+                emit_range(i, last_nl + 1);
+                i = last_nl + 1;
+            } else if (j < m && (j - i) >= 2) {
+                emit_range(i, j - 1);
+                i = j - 1;
+            } else {
+                emit_range(i, j);
+                i = j;
+            }
+        }
+        return;
+    }
+
+    // Exact GPT-2 / EXAONE-4.0 ByteLevel pre-tokenizer pattern:
+    // 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
 
     while (i < m) {
         uint32_t c0 = sp[i].cp;

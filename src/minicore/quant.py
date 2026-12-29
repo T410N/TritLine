@@ -22,7 +22,7 @@ class RMSNorm(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         x_f32 = x.float()
         inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x_f32 * inv_rms).to(x.dtype) * self.weight
+        return (x_f32 * inv_rms * self.weight.float()).to(x.dtype)
 
 
 def ternary_quantize(
@@ -30,12 +30,13 @@ def ternary_quantize(
     scale_dims: tuple[int, ...] | None = None,
     eps: float = 1e-5,
 ) -> tuple[Tensor, Tensor]:
-    """AbsMean ternary quantization to {-1, 0, +1} with exact scale control."""
+    """AbsMean ternary quantization to {-1, 0, +1} with FP32 scale precision."""
+    w_f32 = w.float()
     if scale_dims is None:
-        scale = w.abs().mean().clamp(min=eps)
+        scale = w_f32.abs().mean().clamp(min=eps)
     else:
-        scale = w.abs().mean(dim=scale_dims, keepdim=True).clamp(min=eps)
-    q = torch.clamp(torch.round(w / scale), -1.0, 1.0)
+        scale = w_f32.abs().mean(dim=scale_dims, keepdim=True).clamp(min=eps)
+    q = torch.clamp(torch.round(w_f32 / scale), -1.0, 1.0)
     return q, scale
 
 
@@ -56,20 +57,20 @@ def ternary_ste(
     scale_dims: tuple[int, ...] | None = None,
     eps: float = 1e-5,
 ) -> tuple[Tensor, Tensor]:
-    """AbsMean 1.58-bit ternary Straight-Through Estimator (STE)."""
+    """AbsMean 1.58-bit ternary Straight-Through Estimator (STE) with FP32 scale."""
     q, scale = ternary_quantize(w.detach(), scale_dims=scale_dims, eps=eps)
-    w_q = q * scale
+    w_q = (q * scale).to(w.dtype)
     w_ste = _STEPassThrough.apply(w, w_q)
     return w_ste, scale
 
 
 def int8_act_quant(x: Tensor, eps: float = 1e-5) -> tuple[Tensor, Tensor]:
-    """Per-token symmetric INT8 activation quantization returning `(x_int, scale)`.
+    """Per-token symmetric INT8 activation quantization returning `(x_int, scale)` in FP32.
 
     `x_int` holds exact integer values in `[-127, 127]` (FP32) so matmuls against
     `{-1, 0, +1}` trits accumulate as exact integers (< 2^24) matching C++ INT32 LUTs.
     """
-    x_det = x.detach()
+    x_det = x.detach().float()
     abs_max = x_det.abs().amax(dim=-1, keepdim=True).clamp(min=eps)
     scale = abs_max / 127.0
     x_int = torch.clamp(torch.round(x_det / scale), -127.0, 127.0)
@@ -82,7 +83,7 @@ def int8_act_ste(x: Tensor, eps: float = 1e-5) -> Tensor:
     Safe on all-zero rows (clamps abs_max to `eps`, returning exact 0.0 without NaN/Inf).
     """
     x_int, scale = int8_act_quant(x, eps=eps)
-    x_q = x_int * scale
+    x_q = (x_int * scale).to(x.dtype)
     return _STEPassThrough.apply(x, x_q)
 
 

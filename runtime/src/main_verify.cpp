@@ -191,8 +191,8 @@ bool verify_standalone_kernels() {
         if (md_avx >= 1e-4f || md_raw >= 1e-4f) return false;
     }
 
-    // D. Test v0.3 Per-Head QK-Norm RMSNorm (32x64 and 8x64, eps=1e-5)
-    for (auto [NH, HD] : std::vector<std::pair<int, int>>{{32, 64}, {8, 64}, {4, 32}}) {
+    // D. Test v0.3 Per-Head QK-Norm RMSNorm (EXAONE 32x64/8x64, Qwen3 16x128/8x128, Mini 4x32)
+    for (auto [NH, HD] : std::vector<std::pair<int, int>>{{32, 64}, {8, 64}, {16, 128}, {8, 128}, {4, 32}}) {
         std::vector<float> xs(NH * HD), xa(NH * HD), w(HD);
         for (auto& v : xs) v = act_dist(rng);
         for (auto& v : w) v = 0.5f + 0.5f * std::fabs(act_dist(rng));
@@ -883,6 +883,9 @@ int main(int argc, char** argv) {
     const auto& hc = engine.cfg();
     std::cout << "[Loaded .trit v" << hc.version << "] " << trit_path
               << " | L=" << hc.n_layers << " D=" << hc.d_model << " V=" << hc.vocab_size
+              << " | GLA=" << engine.gla_n_heads() << "x" << engine.gla_head_dim()
+              << " GQA=" << engine.gqa_n_heads() << "x" << engine.gqa_head_dim()
+              << " | E=" << hc.n_blocks << "x" << hc.block_size
               << " | norm=" << (engine.is_qk_reorder_ln() ? "qk_reorder_ln" : "pre_ln")
               << " | qk_norm=" << (engine.use_qk_norm() ? "on" : "off")
               << " | hot_vocab=" << hc.hot_vocab_size

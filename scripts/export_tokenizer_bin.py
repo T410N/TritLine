@@ -58,6 +58,7 @@ TOKEN_FLAG_SPECIAL = 1 << 1
 
 VOCAB_FLAG_USE_REGEX = 1 << 0
 VOCAB_FLAG_ADD_PREFIX_SPACE = 1 << 1
+VOCAB_FLAG_QWEN2_REGEX = 1 << 2
 
 
 def _pad4(n: int) -> int:
@@ -162,15 +163,36 @@ def export_tokenizer_bin(src_tok_json: Path, out_bin: Path) -> dict[str, Any]:
     alt_eos_id = _find_token_id(piece_to_id, ["[EOS]", "<|eos|>", "</s>", "<|endoftext|>"])
     # In EXAONE-4.0 config.json, eos_token_id = 361 ([|endofturn|]), with [EOS] = 2 as alt_eos_id
     eos_id = eot_id if eot_id >= 0 else alt_eos_id
-    pad_id = _find_token_id(piece_to_id, ["[PAD]", "<|pad|>", "<pad>"])
+    pad_id = _find_token_id(piece_to_id, ["[PAD]", "<|pad|>", "<pad>", "<|endoftext|>"])
     unk_id = _find_token_id(piece_to_id, ["[UNK]", "<|unk|>", "<unk>"])
 
     pre_tok = data.get("pre_tokenizer") or {}
     flags = 0
-    if pre_tok.get("use_regex", True):
-        flags |= VOCAB_FLAG_USE_REGEX
-    if pre_tok.get("add_prefix_space", False):
-        flags |= VOCAB_FLAG_ADD_PREFIX_SPACE
+    if pre_tok.get("type") == "Sequence":
+        sub_list = pre_tok.get("pretokenizers") or []
+        has_qwen2_split = False
+        byte_use_regex = False
+        byte_add_prefix = False
+        for sub in sub_list:
+            stype = sub.get("type")
+            if stype == "Split":
+                pat = (sub.get("pattern") or {}).get("Regex", "")
+                if "(?i:'s|'t|" in pat or "|\\p{N}|" in pat:
+                    has_qwen2_split = True
+            elif stype == "ByteLevel":
+                byte_use_regex = bool(sub.get("use_regex", False))
+                byte_add_prefix = bool(sub.get("add_prefix_space", False))
+        if has_qwen2_split:
+            flags |= VOCAB_FLAG_USE_REGEX | VOCAB_FLAG_QWEN2_REGEX
+        elif byte_use_regex:
+            flags |= VOCAB_FLAG_USE_REGEX
+        if byte_add_prefix:
+            flags |= VOCAB_FLAG_ADD_PREFIX_SPACE
+    else:
+        if pre_tok.get("use_regex", True):
+            flags |= VOCAB_FLAG_USE_REGEX
+        if pre_tok.get("add_prefix_space", False):
+            flags |= VOCAB_FLAG_ADD_PREFIX_SPACE
 
     header = struct.pack(
         "<8sIIIIiiiiiiIIII",

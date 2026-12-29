@@ -13,7 +13,8 @@ All counts below are computed analytically by `minicore.config.compute_budget()`
 | **`v0.1`** | [minicore_v01.yaml](configs/minicore_v01.yaml) | 9 GLA + 3 GQA (`top_k=8`, `aux`) | 216.28 M / 45.53 M | 3.844 | 0.000 | **3.844** (`<= 4.5`) | **9.326** (`<= 10.0`) | 0.000 | 0.00 KiB |
 | **`v0.2-spine-bias`** | [minicore_v02_spine_bias.yaml](configs/minicore_v02_spine_bias.yaml) | 9 GLA + 3 GQA (`d_shared=256`, `top_k=6`, `bias`) | 221.00 M / 45.53 M | 3.844 | 1.125 | **4.969** (`<= 6.0`) | **8.426** (-9.65%) | 0.000 | 0.00 KiB |
 | **`v0.2-full-pkm`** | [minicore_v02_full_pkm.yaml](configs/minicore_v02_full_pkm.yaml) | Above + Layer-6 PKM (`65,536` slots, INT8) | 271.86 M / 45.53 M | 3.844 | 1.125 | **4.969** (`<= 6.0`) | **8.426** (-9.65%) | 48.000 | **24.00 KiB** (0.023 MiB) |
-| **`v0.3-exaone12b`** | [tritline_v03_exaone12b.yaml](configs/tritline_v03_exaone12b.yaml) | 23 GLA + 7 GQA (`d=2048, W=1024, d_sh=256, Top-8, 48K, PKM 262K`) | 2141.83 M / 622.18 M | 12.750 | 7.500 | **20.250** (`<= 22.0`) | **118.564** (`+21.24 lm@85%`) | 512.000 | **64.00 KiB** (0.0625 MiB) |
+| **`v0.3-exaone12b`** | [tritline_v03_exaone12b.yaml](configs/tritline_v03_exaone12b.yaml) | 23 GLA + 7 GQA (`d=2048, W=1024, d_sh=256, Top-8, 48K, PKM 262K`) | 2141.84 M / 622.19 M | 12.750 | 7.500 | **20.250** (`<= 22.0`) | **118.591** (`+21.24 lm@85%`) | 512.000 | **64.00 KiB** (0.0625 MiB) |
+| **`v0.3-qwen3-17b`** | [tritline_v03_qwen3_17b.yaml](configs/tritline_v03_qwen3_17b.yaml) | 24 GLA (`32H×64`) + 4 GQA (`16Q/8KV×128, W=1024`), `d_sh=128, E=47×128, Top-8, untied 48K, PKM 262K` | 1901.57 M / 589.54 M | 14.000 | 3.500 | **17.500** (`21.516` w/ INT4 Hot-4K `<= 22.0`) | **114.698** (`+21.24 INT8 / +17.24 INT4@85%`) | 512.000 | **64.00 KiB** (0.0625 MiB) |
 
 - **Iso-Active Invariant:** `v0.1` (`8 × 128 = 1024`), `v0.2-spine-bias` (`256 + 6 × 128 = 1024`), and `v0.2-full-pkm` (`256 + 6 × 128 = 1024`) share the exact same `45.53 M` active core parameter count.
 - **L3 Budget incl. FP16 KV Scales (`0.094 MiB`):** `v0.1` = `3.938 MiB`, `v0.2` = `5.063 MiB` (both well within `<= 4.5 MiB` / `<= 6.0 MiB` limits).
@@ -419,3 +420,57 @@ Measured on Intel Core Ultra 7 255H (`minicore_v0.2_full_pkm.trit`, `Hot=4096 / 
   - `v0.3` 1.2B (`tritline_v03_exaone12b.trit`): **PASS** (`argmax = 4/4`, AVX2 `4.053e-06`, `INT4_HOT_INT8_COLD 0.00e+00`).
   - Original `pruned_exaone4_48k/vocab.bin`: **PASS** (`4/4 domains`, `1,187/1,187` = **100.00% exact**).
   - Recalibrated `pruned_exaone4_48k_recal/vocab.bin`: **PASS** (`4/4 domains`, `1,187/1,187` = **100.00% exact**).
+
+---
+
+## 10. Branch `track/qwen3-a100`: 100% Apache 2.0 Single-Line (`Qwen3-1.7B` B3 + `Qwen4-35B-A3B` Fast Distillation)
+
+- **Scope & Disk Protection (255H CPU-Only Prep):** Downloaded only `Qwen/Qwen3-1.7B` metadata/tokenizer JSONs into `data/tokenizers/Qwen__Qwen3-1.7B/` (zero `.safetensors`/`.gguf` weights and zero 60M corpus written on 255H).
+- **Verified Real `Qwen/Qwen3-1.7B` `config.json`:**
+  - `num_hidden_layers=28`, `hidden_size=2048`, `intermediate_size=6144`, `num_attention_heads=16`, `num_key_value_heads=8`, `head_dim=128`, `vocab_size=151936`, `rope_theta=1000000`, `rope_scaling=null`, `tie_word_embeddings=true`, `rms_norm_eps=1e-06`, `bos_token_id=151643`, `eos_token_id=151645`.
+
+### 10.1 `tritline_v03_qwen3_17b.yaml` Hardware Budget (Exact 0-Param Meta Match: `1,901,574,917` Params)
+
+| Component / Memory Tier | Configuration | Footprint / Per-Token Read | 255H Constraint |
+| :--- | :--- | :---: | :---: |
+| **Total / Active Core Params** | 24 GLA (`32H×64`) + 4 SlidingGQA (`[6, 13, 20, 27]`, `16Q/8KV×128, W=1024`) + untied 48K `lm_head` + Layer-14 PKM | `1,901.57 M` / `589.54 M` | Exact `0`-param diff vs `meta` |
+| **FFN (Exact 6144 Split)** | Tier 0 Spine `d_shared=128` (2.0 bpw) + Tier 1 `47 × 128 = 6016`, `top_k=8`, `bias` LB | `6,144` exact (zero neuron duplication) | Dynamic `n_blocks=47` |
+| **Tier 0: L3 Resident State** | 24 GLA FP16 (`6.000 MiB`) + 4 GQA INT8 (`8.000 MiB`) | `14.000 MiB` (`+0.125 MiB` KV scales) | — |
+| **Tier 0: L3 Shared Spine** | `d_shared=128`, 2-Trit/Nibble (`2.0 bpw`), 28 layers | `3.500 MiB` | — |
+| **Tier 0: L3 Total (24 MiB Cache)** | State + Spine (`17.625 MiB` w/ scales) | **`17.500 MiB`** (`21.641 MiB` incl. INT4 Hot-4K + scales) | **`<= 22.0 MiB` PASS** |
+| **Tier 1: Active Core DRAM/tok** | 5-trit ternary (`108.800 MiB`) + routers (`2.570 MiB`) + aux FP16 (`3.326 MiB`) + scales | **`114.698 MiB/tok`** | Linear streaming |
+| **Tier 2: RAM-Resident PKM** | Layer 14 (`512² = 262,144` slots, `d=2048`, INT8 sym, `zero_values` init) | `512.000 MiB` RAM / **`64.00 KiB/tok`** | `0.0625 MiB/tok` random read |
+| **Untied 2-Stage `lm_head` (48K)** | Full INT8 `96.19 MiB` \| Hot-4K INT4 `4.02 MiB` \| Expected INT8 `@85%` `21.24 MiB` (INT4 Hot `@85%` `17.24 MiB`) | **`17.24–21.24 MiB/tok`** | Untied `.clone()` preserves `tok_emb` |
+
+### 10.2 48K Lossless Qwen3 Tokenizer & Hot-4K Recalibration (`runs/qwen3_b3/pruned_qwen3_48k/`)
+
+- **Artifacts Tracked in Git (4.2 MB total):** `vocab_map.json`, `pruned_tokenizer.json`, `vocab.bin` (`1.07 MiB`, `TVOC0001` with `VOCAB_FLAG_QWEN2_REGEX`), `tokenizer_parity_fixture.bin`, `hot_recalibration_report.json`.
+- **Pruning & Fix Highlights:**
+  - Compressed `151,669 -> 49,152` (-67.6% vocab/lm_head; merges `151,387 -> 48,870`) with `--prioritize-hangul` preserving Qwen3's Korean Hangul vocabulary (`korean_tech_chat`: `237 -> 238` tokens, `0.738 -> 0.741 tok/c`) and registering all 26 `added_tokens` inside `model.vocab` so Rust `tokenizers` honors exact Hot-4K IDs (`<|endoftext|>=0, <|im_start|>=1, <|im_end|>=2, <think>=3, </think>=4`).
+  - Verified **100% lossless round-trip** across Korean, English, Verilog, C, Python, Qwen3 specials, and `<thought>...</thought>`.
+  - Added exact Qwen2/Qwen3 regex pre-tokenization (`VOCAB_FLAG_QWEN2_REGEX = 1 << 2`) in `scripts/export_tokenizer_bin.py` and `runtime/src/tokenizer.cpp`: C++ `main_verify --tokenizer` achieved **1,182 / 1,182 tokens (100.00% exact match)** in `3.42 ms` load time.
+
+| Domain | Tokens | Lossless | Hot-4K Before → After (Delta) | Hot-3072 Before → After (Delta) |
+| :--- | ---: | :---: | :---: | :---: |
+| `korean_tech_chat` | 238 | **100%** | `39.50%` → **`95.00%`** (**`+55.46 pp`**) | `37.80%` → **`92.00%`** (**`+54.20 pp`**) |
+| `english_gre_reading` | 156 | **100%** | `55.10%` → **`57.70%`** (`+2.56 pp`) | `51.30%` → **`56.40%`** (`+5.13 pp`) |
+| `c_verilog_rtl` | 333 | **100%** | `79.90%` → **`87.70%`** (`+7.81 pp`) | `78.70%` → **`83.80%`** (`+5.10 pp`) |
+| **Core 3-Domain Total** | **727** | **100%** | `61.40%` → **`83.60%`** (**`+22.28 pp`**) | `59.40%` → **`80.60%`** (**`+21.19 pp`**) |
+| *Held-Out Unseen Korean* | 208 | **100%** | `15.90%` → **`99.50%`** (**`+83.65 pp`**) | `15.90%` → **`96.60%`** (**`+80.76 pp`**) |
+
+### 10.3 Surgical Traps Resolved & A100 Pipeline Additions
+
+1. **3 Qwen3 Surgical Traps (`src/minicore/` + `runtime/`):**
+   - **Mixed `head_dim` (`gla_head_dim=64 != gqa_head_dim=128`):** Independent `gla_n_heads`/`gla_head_dim` vs `gqa_n_heads`/`gqa_head_dim` across `config.py`, `mixers.py`, `export.py` (`ARCH_FLAG_MIXED_HEAD_DIM` inside existing 128B `TritHeader`), `surgery.py` (`load_and_convert_qwen3()` + `ShardedSafeTensorsReader` + channel-aligned KV expansion + `[128 -> 64]` mean-folded QK-Norm), and C++ `runtime/` (`trit_format.hpp`, `model.hpp/cpp`, `main_verify.cpp`, `main_bench.cpp`).
+   - **Dynamic `n_blocks=47`:** Verified zero hardcoded `64`-block limits across PyTorch and C++ (pre-allocated `router_cands_` sized dynamically to `cfg_.n_blocks`).
+   - **Tied → Untied `lm_head`:** `load_and_convert_qwen3()` clones `tok_emb.weight` into an independent `lm_head.weight` parameter (`data_ptr` verified distinct) protecting input embeddings from INT4 Hot-4K quantization.
+2. **Fast Text-Only Teacher Extractor (`scripts/extract_qwen4_fast.py`):** 487 unique seeds (`code_debug: 108`, `code_gen: 105`, `arch_decision: 141`, `collab_multiturn: 133`, default `--target 2200`, `--concurrency 8..16`), no execution verifier, 4 text guards (reasoning→`<thought>` unification, CJK/JP/VI blocker outside fenced code, `arch_decision` hedging blocker, length cap + immediate per-record `flush()` + `--out` auto-resume + `--mock`).
+3. **A100 Base Corpus & Training Upgrades (`scripts/prepare_base_corpus.py`, `scripts/train_surgery.py`):**
+   - Streaming `uint16` memmap builder (`--dry-run-small --num-tokens 50000 --synthetic` passed at `38.3%` code / `61.7%` KO+EN text, **`Peak RSS = 69.8 MiB <= 2.5 GiB`**).
+   - `train_surgery.py --base-arch qwen3`: Stage A online BF16 teacher KL+MSE (`--no-grad-ckpt`), Stage B `bitlinear_alpha` annealing + `--compile mixers_only` + FP32 1D/Norm hygiene + `--resume`, Stage C `extract_qwen4_fast.py` JSONL assistant-only masking (`--seq-len 2560`) + `--export-trit` / `--auto-export-trit`.
+
+### 10.4 Full Zero-Regression Verification Summary
+
+- **Python Unit & Integration Suite (`pytest -v tests`):** **48 / 48 PASSED** (all 41 legacy `v0.1`/`v0.2`/`v0.3-EXAONE`/`M1-M4` tests + 7 new tests in [tests/test_qwen3_b3.py](tests/test_qwen3_b3.py) including synthetic Mini Qwen3 B3 `gla_hd=32 != gqa_hd=64`, `n_blocks=7`, `pre_ln+qk_norm`, untied `lm_head` -> Stage A -> Stage B -> `.trit` v3 -> C++ `main_verify` `< 1e-3`, `argmax=8/8`).
+- **C++20 `runtime/build/main_verify` (All 7 Targets PASS):**
+  - `v0.2` (`minicore_v0.2_full_pkm.trit`), `v0.3` Mini (`tritline_v03_mini.trit`), `v0.3` 1.2B (`tritline_v03_exaone12b.trit`), Mini Qwen3 B3 (`GLA=8x32 GQA=4x64 E=7x64`), `pruned_exaone4_48k/vocab.bin`, `pruned_exaone4_48k_recal/vocab.bin`, and `pruned_qwen3_48k/vocab.bin` (`1,182/1,182 = 100.00%`).
