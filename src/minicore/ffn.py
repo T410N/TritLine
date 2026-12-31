@@ -226,7 +226,7 @@ class SparseMicroBlockFFN(nn.Module):
 
         with torch.no_grad():
             h_valid = h_padded[group_ids, pos_in_group]
-            relu2_zeros = int((h_valid == 0).sum().item())
+            relu2_zeros = (h_valid == 0).sum()
             relu2_total = h_valid.numel()
 
         h_padded = self._quantize_act(h_padded)
@@ -355,13 +355,13 @@ class SparseMicroBlockFFN(nn.Module):
                 )
 
         # 4. Tier 0 Shared Spine parallel path (always-on 1.58-bit Ternary + ReLU^2)
-        shared_zeros = 0
+        shared_zeros: int | Tensor = 0
         shared_total = 0
         if self.shared_up is not None and self.shared_down is not None:
             h_s = F.relu(self.shared_up(x_flat))
             h_s = h_s * h_s
             with torch.no_grad():
-                shared_zeros = int((h_s == 0).sum().item())
+                shared_zeros = (h_s == 0).sum()
                 shared_total = h_s.numel()
             out_flat = out_flat + self.shared_down(h_s)
 
@@ -369,43 +369,56 @@ class SparseMicroBlockFFN(nn.Module):
         if self.training and self.load_balance_mode == "bias" and self.auto_update_router_bias:
             self.update_router_bias(block_hits)
 
-        # 6. Detached routing & sparsity telemetry
+        # 6. Detached routing & sparsity telemetry (single batched GPU->CPU sync!)
         with torch.no_grad():
             total_ffn_dim = float(self.d_shared + self.n_blocks * self.block_size)
             active_ffn_dim = float(self.d_shared + self.top_k * self.block_size)
             structural_active = active_ffn_dim / total_ffn_dim
             structural_skip = 1.0 - structural_active
 
-            combined_zeros = relu2_zeros + shared_zeros
+            z_t1 = relu2_zeros.float() if isinstance(relu2_zeros, Tensor) else torch.tensor(float(relu2_zeros), device=device)
+            z_sh = shared_zeros.float() if isinstance(shared_zeros, Tensor) else torch.tensor(float(shared_zeros), device=device)
+            probs_nz = f_i.clamp(min=1e-12)
+            ent_t = -(torch.where(f_i > 0, f_i * torch.log(probs_nz), torch.zeros_like(f_i))).sum()
+            starved_t = (block_hits == 0).sum().float()
+            min_hit_t = block_hits.min().float()
+            max_hit_t = block_hits.max().float()
+            if self.router_bias is not None:
+                bmin_t = self.router_bias.min().float()
+                bmax_t = self.router_bias.max().float()
+            else:
+                bmin_t = torch.zeros((), device=device)
+                bmax_t = torch.zeros((), device=device)
+
+            scalars = torch.stack(
+                [aux_loss.detach().float(), z_t1, z_sh, ent_t, starved_t, min_hit_t, max_hit_t, bmin_t, bmax_t]
+            ).tolist()
+            aux_val, z1_val, zsh_val, entropy, starved_f, min_h_f, max_h_f, bias_min, bias_max = scalars
+
+            combined_zeros = z1_val + zsh_val
             combined_total = relu2_total + shared_total
             intra_zero = combined_zeros / float(max(combined_total, 1))
-            shared_zero_ratio = shared_zeros / float(max(shared_total, 1)) if shared_total > 0 else 0.0
+            shared_zero_ratio = zsh_val / float(max(shared_total, 1)) if shared_total > 0 else 0.0
             effective_active = structural_active * (1.0 - intra_zero)
 
-            probs_nz = f_i[f_i > 0]
-            entropy = float(-(probs_nz * torch.log(probs_nz)).sum().item())
             max_entropy = math.log(self.n_blocks) if self.n_blocks > 1 else 1.0
             entropy_norm = entropy / max_entropy if max_entropy > 0 else 1.0
 
-            starved = int((block_hits == 0).sum().item())
-            bias_min = float(self.router_bias.min().item()) if self.router_bias is not None else 0.0
-            bias_max = float(self.router_bias.max().item()) if self.router_bias is not None else 0.0
-
             stats = FFNStats(
-                aux_loss=float(aux_loss.detach().item()),
+                aux_loss=float(aux_val),
                 structural_skip_ratio=structural_skip,
                 structural_active_ratio=structural_active,
                 intra_block_zero_ratio=intra_zero,
                 effective_active_ffn_ratio=effective_active,
-                router_entropy=entropy,
+                router_entropy=float(entropy),
                 router_entropy_norm=entropy_norm,
-                min_block_hits=int(block_hits.min().item()),
-                max_block_hits=int(block_hits.max().item()),
-                dead_blocks=starved,
-                block_hits=block_hits.detach().cpu(),
-                starved_blocks=starved,
-                router_bias_min=bias_min,
-                router_bias_max=bias_max,
+                min_block_hits=int(min_h_f),
+                max_block_hits=int(max_h_f),
+                dead_blocks=int(starved_f),
+                block_hits=block_hits.detach(),
+                starved_blocks=int(starved_f),
+                router_bias_min=float(bias_min),
+                router_bias_max=float(bias_max),
                 shared_relu2_zero_ratio=shared_zero_ratio,
             )
             self.last_stats = stats

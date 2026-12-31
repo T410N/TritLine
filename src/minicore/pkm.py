@@ -123,16 +123,28 @@ class ProductKeyMemory(nn.Module):
         x_flat = x.reshape(-1, self.d_model)
 
         slot_indices, slot_weights = self.lookup(x_flat)
-        gathered = self.values(slot_indices)  # [M, top_k, d_model]
-        if self.use_int8_values and self.bitlinear_alpha > 0.0:
-            gathered_q = int8_act_ste(gathered, eps=self.eps)
+        if not (self.use_int8_values and self.bitlinear_alpha > 0.0):
+            mem_out = F.embedding_bag(
+                slot_indices,
+                self.values.weight.float(),
+                per_sample_weights=slot_weights,
+                mode="sum",
+            ).to(x.dtype)
+        else:
+            uniq_idx, inv_idx = torch.unique(slot_indices, return_inverse=True)
+            u_vals = self.values(uniq_idx)
+            u_q = int8_act_ste(u_vals, eps=self.eps)
             if self.bitlinear_alpha >= 1.0:
-                gathered = gathered_q
+                u_eff = u_q.float()
             else:
                 a = self.bitlinear_alpha
-                gathered = (1.0 - a) * gathered + a * gathered_q
-
-        mem_out = torch.einsum("mk,mkd->md", slot_weights, gathered.float()).to(x.dtype)
+                u_eff = ((1.0 - a) * u_vals + a * u_q).float()
+            mem_out = F.embedding_bag(
+                inv_idx.view(slot_indices.shape),
+                u_eff,
+                per_sample_weights=slot_weights,
+                mode="sum",
+            ).to(x.dtype)
         out = (self.gate.to(x.dtype) * mem_out).view(orig_shape)
 
         with torch.no_grad():

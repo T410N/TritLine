@@ -104,7 +104,11 @@ class BitLinear(nn.Module):
         self.out_features = out_features
         self.use_bitlinear = use_bitlinear
         self.eps = eps
-        self.bitlinear_alpha = float(bitlinear_alpha)
+        self._bitlinear_alpha = float(bitlinear_alpha)
+        self._alpha_mode = 0 if self._bitlinear_alpha <= 0.0 else (2 if self._bitlinear_alpha >= 1.0 else 1)
+        self.register_buffer(
+            "_alpha_buf", torch.tensor(self._bitlinear_alpha, dtype=torch.float32), persistent=False
+        )
 
         self.weight = nn.Parameter(torch.empty(out_features, in_features))
         if bias:
@@ -124,11 +128,23 @@ class BitLinear(nn.Module):
         q, scale = ternary_quantize(self.weight.detach().float(), scale_dims=None, eps=self.eps)
         return q.to(torch.int8), scale.reshape(1).to(torch.float32)
 
+    @property
+    def bitlinear_alpha(self) -> float:
+        return self._bitlinear_alpha
+
+    @bitlinear_alpha.setter
+    def bitlinear_alpha(self, value: float) -> None:
+        v = float(value)
+        self._bitlinear_alpha = v
+        self._alpha_mode = 0 if v <= 0.0 else (2 if v >= 1.0 else 1)
+        if "_alpha_buf" in self._buffers and self._buffers["_alpha_buf"] is not None:
+            self._buffers["_alpha_buf"].fill_(v)
+
     def forward(self, x: Tensor) -> Tensor:
-        if not self.use_bitlinear or self.bitlinear_alpha <= 0.0:
+        if not self.use_bitlinear or self._alpha_mode == 0:
             return F.linear(x, self.weight, self.bias)
         if (
-            self.bitlinear_alpha >= 1.0
+            self._alpha_mode == 2
             and not torch.is_grad_enabled()
             and x.dtype == torch.float32
             and self.in_features <= 131072
@@ -142,9 +158,12 @@ class BitLinear(nn.Module):
             return out
         x_q = int8_act_ste(x, eps=self.eps)
         w_q, _ = ternary_ste(self.weight, scale_dims=None, eps=self.eps)
-        if self.bitlinear_alpha >= 1.0:
+        if self._alpha_mode == 2:
             return F.linear(x_q, w_q, self.bias)
-        a = self.bitlinear_alpha
-        x_eff = (1.0 - a) * x + a * x_q
-        w_eff = (1.0 - a) * self.weight + a * w_q
+        # Use non-persistent scalar buffer when annealing (0 < alpha < 1) so torch.compile
+        # compiles once for mode==1 and never recompiles across annealing steps.
+        a_x = self._alpha_buf.to(dtype=x.dtype)
+        a_w = self._alpha_buf.to(dtype=self.weight.dtype)
+        x_eff = (1.0 - a_x) * x + a_x * x_q
+        w_eff = (1.0 - a_w) * self.weight + a_w * w_q
         return F.linear(x_eff, w_eff, self.bias)

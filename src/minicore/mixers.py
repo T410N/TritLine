@@ -153,6 +153,81 @@ class GatedLinearAttention(nn.Module):
             raise NotImplementedError("DeltaNet error-correction state update is reserved.")
         raise ValueError(f"Unknown state_update_rule: {self.state_update_rule}")
 
+    def _forward_chunkwise(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        log_alpha: Tensor,
+        state: Tensor | None,
+        return_state: bool,
+        chunk_size: int = 64,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Exact O(S * C) chunkwise parallel GLA (algebraically equivalent to full SxS & step())."""
+        bsz, n_heads, seq_len, head_dim = q.shape
+        compute_dtype = q.dtype if q.dtype in (torch.bfloat16, torch.float16) else torch.float32
+        pad = (chunk_size - (seq_len % chunk_size)) % chunk_size
+        if pad > 0:
+            q_in = F.pad(q, (0, 0, 0, pad))
+            k_in = F.pad(k, (0, 0, 0, pad))
+            v_in = F.pad(v, (0, 0, 0, pad))
+            la_in = F.pad(log_alpha, (0, pad), value=0.0)
+        else:
+            q_in, k_in, v_in, la_in = q, k, v, log_alpha
+
+        n_chunks = (seq_len + pad) // chunk_size
+        q_c = q_in.to(compute_dtype).view(bsz, n_heads, n_chunks, chunk_size, head_dim)
+        k_c = k_in.to(compute_dtype).view(bsz, n_heads, n_chunks, chunk_size, head_dim)
+        v_c = v_in.to(compute_dtype).view(bsz, n_heads, n_chunks, chunk_size, head_dim)
+        la_c = la_in.view(bsz, n_heads, n_chunks, chunk_size)
+
+        # Intra-chunk cumulative log-decay in FP32 (strictly <= 0 -> overflow-free)
+        g_c = torch.cumsum(la_c, dim=-1)  # [B, H, M, C]
+        causal_mask = torch.ones(chunk_size, chunk_size, device=q.device, dtype=torch.bool).tril()
+        diff = g_c.unsqueeze(-1) - g_c.unsqueeze(-2)
+        safe_diff = torch.where(causal_mask, diff, torch.zeros_like(diff))
+        decay_mat = (torch.exp(safe_diff) * causal_mask.to(safe_diff.dtype)).to(compute_dtype)
+
+        # Parallel intra-chunk output across all M chunks
+        intra_scores = torch.matmul(q_c, k_c.transpose(-2, -1)) * decay_mat
+        y_intra = torch.matmul(intra_scores, v_c).float()
+
+        # Parallel chunk summary states: Delta_S[m] = (K_m * exp(g_end - g_m))^T @ V_m
+        g_end = g_c[..., -1:]  # [B, H, M, 1]
+        tail_decay = torch.exp(g_end - g_c).unsqueeze(-1).to(compute_dtype)
+        delta_s = torch.matmul((k_c * tail_decay).transpose(-2, -1), v_c).float()
+
+        chunk_decay = torch.exp(g_end).unsqueeze(-1)  # [B, H, M, 1, 1] FP32
+        q_decay = torch.exp(g_c).unsqueeze(-1)        # [B, H, M, C, 1] FP32
+
+        s_cur = (
+            state.float()
+            if state is not None
+            else torch.zeros(bsz, n_heads, head_dim, head_dim, device=q.device, dtype=torch.float32)
+        )
+        q_c_f32 = q_c.float()
+        inter_outs: list[Tensor] = []
+        for m in range(n_chunks):
+            inter_outs.append(torch.matmul(q_c_f32[:, :, m], s_cur) * q_decay[:, :, m])
+            if m + 1 < n_chunks or return_state:
+                if pad > 0 and m + 1 == n_chunks and return_state:
+                    valid_len = chunk_size - pad
+                    g_last_v = g_c[:, :, m, valid_len - 1 : valid_len]
+                    td_v = torch.exp(g_last_v - g_c[:, :, m, :valid_len]).unsqueeze(-1)
+                    ds_v = torch.matmul(
+                        (k_c[:, :, m, :valid_len].float() * td_v).transpose(-2, -1),
+                        v_c[:, :, m, :valid_len].float(),
+                    )
+                    s_cur = torch.exp(g_last_v).unsqueeze(-1) * s_cur + ds_v
+                else:
+                    s_cur = chunk_decay[:, :, m] * s_cur + delta_s[:, :, m]
+
+        y = (y_intra + torch.stack(inter_outs, dim=2)).view(bsz, n_heads, n_chunks * chunk_size, head_dim)
+        if pad > 0:
+            y = y[:, :, :seq_len, :]
+        next_state = s_cur.to(state.dtype if state is not None else q.dtype) if return_state else None
+        return y, next_state
+
     def forward(
         self,
         x: Tensor,
@@ -166,6 +241,14 @@ class GatedLinearAttention(nn.Module):
         q, k, v, decay_logits = self._project_qkv_decay(x)
 
         log_alpha = F.logsigmoid(decay_logits.float())
+        if seq_len > 64:
+            y, next_state = self._forward_chunkwise(
+                q, k, v, log_alpha, state=state, return_state=return_state, chunk_size=64
+            )
+            y = y.to(x.dtype).transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
+            out = self.o_proj(self.sub_ln(y))
+            return out, next_state
+
         cum_log_alpha = torch.cumsum(log_alpha, dim=-1)
 
         causal_mask = torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool).tril()
@@ -376,10 +459,27 @@ class SlidingWindowGQA(nn.Module):
         delta = q_pos.unsqueeze(1) - k_pos.unsqueeze(0)
         mask = (delta >= 0) & (delta < self.window_size)
 
-        scores = torch.matmul(q.float(), k_exp.float().transpose(-2, -1)) * self.scale
-        scores = scores.masked_fill(~mask.unsqueeze(0).unsqueeze(0), float("-inf"))
-        attn = F.softmax(scores, dim=-1)
-        y = torch.matmul(attn, v_exp.float()).to(x.dtype)
+        if (
+            x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and (state is None or state.pos == 0)
+        ):
+            if seq_len <= self.window_size:
+                y = F.scaled_dot_product_attention(
+                    q.to(x.dtype), k_exp.to(x.dtype), v_exp.to(x.dtype), is_causal=True
+                )
+            else:
+                y = F.scaled_dot_product_attention(
+                    q.to(x.dtype),
+                    k_exp.to(x.dtype),
+                    v_exp.to(x.dtype),
+                    attn_mask=mask.unsqueeze(0).unsqueeze(0),
+                )
+        else:
+            scores = torch.matmul(q.float(), k_exp.float().transpose(-2, -1)) * self.scale
+            scores = scores.masked_fill(~mask.unsqueeze(0).unsqueeze(0), float("-inf"))
+            attn = F.softmax(scores, dim=-1)
+            y = torch.matmul(attn, v_exp.float()).to(x.dtype)
 
         next_state: SlidingWindowKVState | None = None
         if return_state:

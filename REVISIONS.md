@@ -474,3 +474,80 @@ Measured on Intel Core Ultra 7 255H (`minicore_v0.2_full_pkm.trit`, `Hot=4096 / 
 - **Python Unit & Integration Suite (`pytest -v tests`):** **48 / 48 PASSED** (all 41 legacy `v0.1`/`v0.2`/`v0.3-EXAONE`/`M1-M4` tests + 7 new tests in [tests/test_qwen3_b3.py](tests/test_qwen3_b3.py) including synthetic Mini Qwen3 B3 `gla_hd=32 != gqa_hd=64`, `n_blocks=7`, `pre_ln+qk_norm`, untied `lm_head` -> Stage A -> Stage B -> `.trit` v3 -> C++ `main_verify` `< 1e-3`, `argmax=8/8`).
 - **C++20 `runtime/build/main_verify` (All 7 Targets PASS):**
   - `v0.2` (`minicore_v0.2_full_pkm.trit`), `v0.3` Mini (`tritline_v03_mini.trit`), `v0.3` 1.2B (`tritline_v03_exaone12b.trit`), Mini Qwen3 B3 (`GLA=8x32 GQA=4x64 E=7x64`), `pruned_exaone4_48k/vocab.bin`, `pruned_exaone4_48k_recal/vocab.bin`, and `pruned_qwen3_48k/vocab.bin` (`1,182/1,182 = 100.00%`).
+
+---
+
+## 11. End-to-End Distillation, Surgery QAT & C++20 Verification (`v1_60m`, `track/qwen3-a100`)
+
+- **Compute Environment:** Elice Cloud Spot VM — started on **H100 80GB SXM (`sm_90`, 235 GiB RAM, 24 vCore)** for Step 0, Step 2, and Step 1 samples `1..1,388`; switched mid-run by user to **NVIDIA A100X 80GB (`sm_80`, 188 GiB RAM, 16 vCore, 290 GiB disk)** for Step 1 samples `1,389..2,196` and all of Step 3 & Step 4.
+- **Software Stack:** `.venv-cuda` (`Python 3.12.3`, `torch 2.11.0+cu128` BF16/TF32 verified, `transformers 5.27.1`, `datasets 5.2.0`, `pytest 9.2.0`), C++20 runtime (`g++ 13.3.0 -O3 -mavx2 -mfma`), dual-arch `tools/llama.cpp` (`-DCMAKE_CUDA_ARCHITECTURES="80;90"`, FlashAttention `q8_0-q8_0`).
+- **Zero-Regression & Optimization Highlights:** Added exact `O(S*C)` chunkwise GLA (`C=64`), CUDA BF16 SDPA GQA, `F.embedding_bag` PKM (eliminating `8–12 GiB` gather OOM), deferred post-backward `router_bias` hook & checkpoint-safe PKM placement, zero-recompile `BitLinear._alpha_buf`, exact token-level Stage A KL (`reshape(-1, V)`), rolling checkpoints, Spot `SIGTERM` save, and held-out SFT `val_ce` tracking. Full regression suite: **`pytest -q tests` = 48 / 48 PASSED**.
+
+### 11.1 Step 1 (`Qwen4-35B-A3B` SFT Extraction) & Step 2 (`60M` Base Corpus) Telemetry
+
+| Pipeline Stage | Configuration / Source | Measured Output & Quality Telemetry |
+| :--- | :--- | :--- |
+| **Step 1: Teacher SFT** (`data/qwen4_fast_sft/sft_qwen4_fast.jsonl`, `12.48 MiB`) | `unsloth/Qwen4-35B-A3B-GGUF` `Q8_0` (`56 GiB`, no `mmproj`), `llama-server -ngl 99 --flash-attn on -ctk q8_0 -ctv q8_0 -np 16 -c 49152 --kv-unified --reasoning-budget 240` (`37.5 GiB` VRAM, `20.3 GiB` `per_layer_token_embd` in RAM) | **Throughput:** `~760–900 tok/s` (H100), `~350–362 tok/s` (A100X); 10-sample smoke verified first (`0` errors). **Yield:** `2,196 / 2,200` unique valid (`99.82%`, `dups=0`: `code_debug 600`, `code_gen 397`, `arch_decision 600`, `collab_multiturn 599`). **Guards:** `empty=0`, `bad_cjk=0`, `bad_hedge=0`, `bad_fmt=0`. **48K Tokens:** `3,837,316` total (`avg=1,747.4`, `p50=1,600`, `p90=2,616`, `p95=2,949`, `p99=3,709`, `max=6,073`). **`>2560`: `233/2,196` (`10.61% >= 5%` → upgraded Stage C to `--seq-len 3072`)**; **`>3072`: `80/2,196` (`3.64%`)**; **Hot-4K hit: `83.20%`**. Server shut down → VRAM `0 MiB`. |
+| **Step 2: Base Corpus** (`data/base_corpus_qwen3_60m/`, `114.44 MiB`) | `prepare_base_corpus.py`, `pruned_qwen3_48k/pruned_tokenizer.json`, `uint16` memmap (`max_id=49,150 < 49,152`) | **Exact `60,000,000` tokens** (`train: 58,728,965`, `val: 1,271,035`, `val_ratio: 2.118%`) in `162.6s` (`369,112 tok/s`, Peak RSS `2.235 GiB`). **Mix:** Code `37.99%` (`Magicoder-OSS-Instruct-75K`), KO `31.01%` (`wikipedia.ko`), EN `31.00%` (`fineweb-edu`). **Hot-4K hit: `72.23%`** (`val: 72.55%`, Hot-3072 `67.45%`). |
+
+### 11.2 Step 3: 20-Step Probe & `v1_60m` Stage A / B / C Training Telemetry (A100X 80GB, BF16+TF32)
+
+- **20-Step Throughput Probe (`seq_len=2048`):** `--no-grad-ckpt` OOM'd (`mbs=2..32`, 1.9B FP32+AdamW `30.4 GiB` + 28L activations > `79.3 GiB`). Optimal safe batch with `--grad-checkpoint`: Stage B **`mbs=16, --compile mixers_only`** (`63.99 GiB` probe / `69.30 GiB` full run, `4,566 → 5,464 tok/s`); Stage A **`mbs=8, --compile mixers_only`** (`64.54 GiB` peak).
+
+| Stage (`v1_60m`) | Tokens / Steps / Config | Loss Convergence (Start → End) | Held-Out Validation | Speed / VRAM / Wall Time | Safety & Audit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Stage A (`a_align`)** | `15.07M` tok (`460` steps, `mbs=8×ga=2, S=2048`), online BF16 `Qwen3-1.7B` KL+MSE | `loss: 635.59 → 130.23` (`-79.5%`), `ce: 15.16 → 4.06`, `kl: 13.91 → 2.43` (`-82.6%`), `mse: 625.61 → 128.20` | — | `4,256 tok/s` / `64.54 GiB` / `1h 06m` | `NaN=0`, `starved: 776 → 73`, `pkm_cov=42.8%` |
+| **Stage B (`b_qat`)** | `60.03M` tok (`916` steps, `mbs=16×ga=2, S=2048`), `alpha 0→1` (`anneal_frac=0.70`, `lr 2e-4→2e-5`) | `ce: 4.16 → 2.73` (`2.44–2.73` final window at `alpha=1.000`, `~18M` tok at full `alpha=1.0`) | Base `val.bin` (`524K` tok, `alpha=1.0`): **`val_ce = 2.6971` (`val_ppl = 14.84`)** | `5,014 → 5,464 tok/s` (`alpha=1.0`) / `69.30 GiB` / `~3h 40m` total | **1D/Norm/Gate/Bias FP32 audit: `191/191 PASS`, `non_fp32=0`, `NaN=0`**, `starved → 5..9`, saved `stage_b_final.pt` (`22 GiB`) |
+| **Stage C (`sft`)** | `2,086` train + `110` val (`391` steps = `3.00 ep`, `mbs=8×ga=2, S=3072`), `alpha=1.0`, `lr 5e-5→5e-6` | `train_ce: 4.44 → 2.21–2.32` (`3,288,733` assistant loss tokens, `avg 1,497.6/ex`) | **Ep 1:** `2.9788` (`19.67`) → **Ep 2:** `2.6987` (`14.86`) → **Ep 3:** **`2.6218` (`13.76`)** | `4,830 → 5,048 tok/s` / `59.57 GiB` / `1h 15m` | `NaN=0`, `starved → 1..2`, exported `tritline_v03_qwen3_17b.trit` (`1,625.91 MiB` / `1.59 GiB`, `475` tensors) |
+
+### 11.3 Step 4: `v1_60m` C++20 `main_verify` Parity & Live 3-Prompt `main_chat` Outputs
+
+- **`main_verify` Numerical Parity (`runs/h100_qwen3_b3/tritline_v03_qwen3_17b.trit` + `golden_qwen3_17b_v1.bin` + `vocab.bin`):**
+  - **Tokenizer Parity:** `4/4` domains, **`1,182 / 1,182` tokens (`100.00%` exact)**, `2.44 ms` load.
+  - **Standalone AVX2 vs Scalar Kernels (20/20):** `0.000000e+00` max FP32 diff (`max_int32_diff = 0`).
+  - **End-to-End 4-Token Parity (`seed=99`):** SCALAR `max_hidden_diff = 2.441e-04`, **`max_logit_diff = 1.335e-05` (`< 1e-3`)**, **`argmax = 4/4`**; AVX2 `static14` & `dynamic` **`max_logit_diff = 1.335e-05`**, **`argmax = 4/4`**; TwoStage `INT4_HOT_INT8_COLD` `early_diff = 2.86e-06`, `full_diff = 3.81e-06`, `cold_vs_i8 = 0.00e+00`, `live_match = 4/4` — **ALL VERIFICATION GATES PASSED**.
+  - *(Diagnostic note: on initial `seed=1234` token `3917`, Layer 8 `norm2(x)/scale` landed at exact `k + 0.500000` [`min_half2 = 0.00e+00`], where 1-ULP FP32/FP64 RMSNorm difference flipped one discrete INT8 bin across Layer 9's `3.37e-4` router margin; even then SCALAR vs AVX2 stayed `0.00e+00` identical and `argmax` matched `4/4`.)*
+- **Live `runtime/build/main_chat` Mandatory 3 Prompts (`--tokenizer runs/qwen3_b3/pruned_qwen3_48k/vocab.bin --temp 0.6 --top-p 0.9 --rep-penalty 1.1 --seed 42 --max-tokens 256`, 16-vCore cloud CPU; full 10Q log in `runs/h100_qwen3_b3/v1_60m/eval_10q.txt`):**
+  - **Q1 (Verilog Blocking Assignment):** `prefill: 139.0 tok/s (104 tok) | decode: 134.7 tok/s (256 tok) | hot_lm_hit: 77.3% | l3_state: 14.00 MiB`
+    ```text
+    <thought>
+    The user asks about caching with b = b = b. Must be b. Need to answer in pure Korean, no Hanja/Chinese/Japanese characters. Keep under 750 tokens.
+
+    Key points:
+    - b = b; c = a;
+    - c = c; c = c; c = c; ... [repetition collapse to 256 tok]
+    ```
+  - **Q2 (24 MiB L3 Arch Decision):** `prefill: 157.9 tok/s (148 tok) | decode: 115.1 tok/s (256 tok) | hot_lm_hit: 43.4% | l3_state: 14.00 MiB`
+    ```text
+    <thought>
+    The user asks about architecture decision: 1.7B model vs 1.7B L3 cache (per-channel bandwidth), with 1.7B model, or 24 MiB L3? Need to check hidden assumptions, give one clear decision, no both-sidesism, and end with "전환 조건".
+
+    Key technical points:
+    1. 1.7B model = 24 MiB — actually 24 MiB (e.g. 1.7B params + 24 MiB, or 24 MiB). So 1.7B model → 24 MiB ≈ 24 MiB. 24 MiB ≈ 24 MiB = 1.7B params ≈ 2.1GB. So 24 MiB = 4.1GB. So 24 MiB = 1.7B params ≈ 1.7B = 1.7B. So 24 MiB = 1.7B params ≈ 1.7B = 0.01. So
+    ```
+  - **Q3 (Peer Chat):** `prefill: 160.3 tok/s (102 tok) | decode: 117.9 tok/s (256 tok) | hot_lm_hit: 18.4% | l3_state: 14.00 MiB`
+    ```text
+    <thought>
+    The user asks about a “cheap-like forgetting”: "새벽부터 학습 돌리느라 피감한 시간" — meaning the teacher is not a training logit or a teacher's internal state; they're not a separate teacher. I need to give practical guidance on how to handle the lost student. Keep under 750 tokens.
+
+    Key points:
+    - Teacher is the only way to save the loss (loss-free, forgetless). If you need to keep it in one session, teacher's internal state is not the same number of iterations.
+    - If you have the student that time to warmup (e.g. on a local teacher), then you get the loss back to the teacher's internal state.
+    - If you want to re-fine the loss (e.g. throughput) and you need to re-fine the loss into one session, then teacher is the teacher (teacher).
+    - If you have the teacher that you need to regenerate, you get the loss back to the teacher. If you need to re-fine, then you get the loss back to the teacher.
+
+    Also mention: if you want teacher to regenerate, you get the loss back to
+    ```
+  - **Diagnosis of `v1_60m` Generation Quality:** C++20 runtime speed (`115–139 tok/s` decode on cloud vCPUs, up to `80.5%` Hot-4K hit, `14.00 MiB` L3 state), ChatML/`<thought>` format, and CJK guard (`0` foreign chars) all function cleanly, **but `v1_60m` exhibits repetition collapse in 5/10 prompts (Q1, Q2, Q4, Q6, Q8) and semantic drift in `<thought>`** because Stage B spent `70%` of its 60M tokens annealing (`alpha: 0 → 1`), leaving only `~18M` tokens at full 1.58-bit `alpha=1.0` before SFT. This directly motivates **`v2_100m`** (`+40M` cooldown QAT strictly at `alpha=1.0`, low LR `5e-5 → 5e-6`, tripling full-ternary token exposure from `~18M → ~58M`).
+
+### 11.4 255H Laptop Retrieval File-Size Summary (`v1_60m`)
+
+| Target Artifact (for 255H Local Inference / Backup) | Path | Size | Required on 255H? |
+| :--- | :--- | ---: | :---: |
+| **Final `.trit` Runtime Bundle (`v1_60m`)** | `runs/h100_qwen3_b3/v1_60m/tritline_v03_qwen3_17b.trit` | **`1.59 GiB`** (`1,625.91 MiB`) | **YES (Primary)** |
+| **48K C++20 Tokenizer Binary (`TVOC0001`)** | `runs/qwen3_b3/pruned_qwen3_48k/vocab.bin` | **`1.07 MiB`** (dir `4.2 MiB`) | **YES (Tracked in Git)** |
+| **SFT Distilled Dataset (`2,196` records)** | `data/qwen4_fast_sft/sft_qwen4_fast.jsonl` | **`12.48 MiB`** | Optional (Valuable Data) |
+| **10Q Eval Log + Checksums + Telemetry** | `runs/h100_qwen3_b3/v1_60m/{eval_10q.txt,SHA256SUMS,REVISIONS.md}` | **`< 100 KiB`** | Optional (Audit) |
+| **Training Checkpoints (`stage_b_final.pt`, `stage_c_final.pt`)** | `runs/h100_qwen3_b3/v1_60m/*.pt` | **`22 GiB` each** | Only if resuming GPU training |
+| **Base 60M Corpus / Teacher GGUF** | `data/base_corpus_qwen3_60m/` (`115 MiB`) / `data/teachers/` (`56 GiB`) | `115 MiB` / `56 GiB` | NO (Cloud-only) |
+

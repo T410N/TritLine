@@ -85,6 +85,7 @@ class HybridBlock(nn.Module):
         x: Tensor,
         state: LayerState = None,
         return_state: bool = False,
+        apply_pkm: bool = True,
     ) -> tuple[Tensor, LayerState, Tensor, FFNStats]:
         if self.norm_placement == "qk_reorder_ln":
             assert self.post_mixer_norm is not None and self.post_ffn_norm is not None
@@ -99,7 +100,7 @@ class HybridBlock(nn.Module):
             ffn_out, aux_loss, ffn_stats = self.ffn(self.norm2(x))
             x = x + ffn_out
 
-        if self.pkm_memory is not None:
+        if apply_pkm and self.pkm_memory is not None:
             x = x + self.pkm_memory(x)
 
         return x, next_state, aux_loss, ffn_stats
@@ -321,14 +322,45 @@ class CPUNativeLM(nn.Module):
         for idx, block in enumerate(self.blocks):
             layer_state = states[idx] if states is not None else None
             if use_ckpt:
+                # Defer router_bias mutation until after this block's backward completes so
+                # forward and checkpoint recompute see bit-identical router_bias & bucket shapes.
+                # Run pkm_memory outside grad_checkpoint so FFN atomic index_add_ 1-ULP variance
+                # can never alter PKM unique_slot count between forward and recompute.
                 def _run_block(inp: Tensor, blk: HybridBlock = block) -> tuple[Tensor, Tensor]:
-                    out_h, _, al, _ = blk(inp, state=None, return_state=False)
-                    return out_h, al
+                    ffn_mod = blk.ffn
+                    has_auto = hasattr(ffn_mod, "auto_update_router_bias")
+                    prev_auto = getattr(ffn_mod, "auto_update_router_bias", False)
+                    if has_auto:
+                        ffn_mod.auto_update_router_bias = False
+                    try:
+                        out_h, _, al, _ = blk(inp, state=None, return_state=False, apply_pkm=False)
+                        return out_h, al
+                    finally:
+                        if has_auto:
+                            ffn_mod.auto_update_router_bias = prev_auto
 
-                x, aux_loss = grad_checkpoint(_run_block, x, use_reentrant=False)
+                x_in_ckpt = x
+                x, aux_loss = grad_checkpoint(_run_block, x_in_ckpt, use_reentrant=False)
+                if block.pkm_memory is not None:
+                    x = x + block.pkm_memory(x)
                 new_state = None
                 stats = block.ffn.last_stats
                 assert stats is not None
+                if (
+                    getattr(block.ffn, "load_balance_mode", None) == "bias"
+                    and getattr(block.ffn, "auto_update_router_bias", False)
+                    and stats.block_hits is not None
+                    and x_in_ckpt.requires_grad
+                ):
+                    hits_ref = stats.block_hits
+                    ffn_ref = block.ffn
+
+                    def _post_bwd_bias_hook(
+                        _grad: Tensor, _ffn: Any = ffn_ref, _hits: Tensor = hits_ref
+                    ) -> None:
+                        _ffn.update_router_bias(_hits)
+
+                    x_in_ckpt.register_hook(_post_bwd_bias_hook)
             else:
                 x, new_state, aux_loss, stats = block(
                     x, state=layer_state, return_state=return_states

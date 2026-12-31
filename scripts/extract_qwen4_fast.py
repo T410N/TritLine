@@ -1958,8 +1958,14 @@ async def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
 
                 for attempt in range(args.max_retries + 1):
                     req_messages = list(messages)
+                    sys_suffix = getattr(args, "system_suffix", "")
+                    if sys_suffix and req_messages and req_messages[0].get("role") == "system":
+                        req_messages[0] = {
+                            "role": "system",
+                            "content": f"{req_messages[0]['content']}\n{sys_suffix}",
+                        }
                     if feedback_note is not None:
-                        req_messages = list(messages[:-1]) + [
+                        req_messages = list(req_messages[:-1]) + [
                             {"role": "user", "content": f"{user_text}\n\n[주의] {feedback_note}"}
                         ]
                     try:
@@ -2099,6 +2105,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-retries", type=int, default=4)
     p.add_argument("--log-every", type=int, default=25)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--system-suffix",
+        type=str,
+        default="",
+        help="Optional extra instruction appended to teacher system prompt only (not saved to SFT JSONL).",
+    )
     p.add_argument("--mock", action="store_true", help="Offline deterministic mock mode (zero network).")
     p.add_argument(
         "--mock-inject-defects",

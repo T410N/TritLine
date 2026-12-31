@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import signal
 import sys
 import time
 from pathlib import Path
@@ -644,13 +645,29 @@ def run_production_stage(args: argparse.Namespace) -> int:
     # 4. Data loading (Stage C SFT JSONL vs Stage A/B uint16 memmap)
     sft_x: np.ndarray | None = None
     sft_y: np.ndarray | None = None
+    sft_val_x: np.ndarray | None = None
+    sft_val_y: np.ndarray | None = None
     memmap_data: np.memmap | None = None
+    val_memmap: np.memmap | None = None
     if args.stage == "sft" and args.sft_jsonl is not None:
         if args.tokenizer is None:
             raise ValueError("Stage C SFT with --sft-jsonl requires --tokenizer path.")
-        sft_x, sft_y, sft_info = load_sft_jsonl_dataset(
+        all_x, all_y, sft_info = load_sft_jsonl_dataset(
             args.sft_jsonl, args.tokenizer, seq_len=seq_len, vocab_size=cfg.vocab_size
         )
+        val_ratio = float(getattr(args, "sft_val_ratio", 0.0))
+        if val_ratio > 0.0 and len(all_x) >= 10:
+            split_rng = np.random.default_rng(args.seed)
+            perm = split_rng.permutation(len(all_x))
+            n_val = max(1, int(round(len(all_x) * val_ratio)))
+            val_idx = perm[:n_val]
+            tr_idx = perm[n_val:]
+            sft_x, sft_y = all_x[tr_idx], all_y[tr_idx]
+            sft_val_x, sft_val_y = all_x[val_idx], all_y[val_idx]
+            sft_info["train_examples"] = int(len(sft_x))
+            sft_info["val_examples"] = int(len(sft_val_x))
+        else:
+            sft_x, sft_y = all_x, all_y
         print(f"[sft_data] {sft_info}", flush=True)
     else:
         if args.data_dir is None or not (args.data_dir / "train.bin").exists():
@@ -658,6 +675,8 @@ def run_production_stage(args: argparse.Namespace) -> int:
                 f"Stage '{args.stage}' requires --data-dir with train.bin (or --sft-jsonl for Stage C, or --dry-run-mini)."
             )
         memmap_data = np.memmap(args.data_dir / "train.bin", dtype=np.uint16, mode="r")
+        if (args.data_dir / "val.bin").exists():
+            val_memmap = np.memmap(args.data_dir / "val.bin", dtype=np.uint16, mode="r")
 
     # 5. Optional frozen BF16 online teacher for Stage A (`a_align`)
     teacher_model: nn.Module | None = None
@@ -672,6 +691,22 @@ def run_production_stage(args: argparse.Namespace) -> int:
     model.train()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     telemetry_path = args.out_dir / f"telemetry_{args.stage}.jsonl"
+    stop_flag_path = ROOT / "STOP_FOR_SPOT"
+    spot_stop_requested = False
+
+    def _on_spot_sigterm(signum: int, _frame: Any) -> None:
+        nonlocal spot_stop_requested
+        spot_stop_requested = True
+        print(f"[train_surgery] Signal {signum} received; will save checkpoint after current step.", flush=True)
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _on_spot_sigterm)
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    tokens_per_step = bsz * grad_accum * seq_len
+    t_window_start = time.perf_counter()
+    steps_in_window = 0
 
     def _sample_microbatch() -> tuple[torch.Tensor, torch.Tensor]:
         if sft_x is not None and sft_y is not None:
@@ -688,6 +723,48 @@ def run_production_stage(args: argparse.Namespace) -> int:
             torch.from_numpy(x_np).to(device, non_blocking=True),
             torch.from_numpy(y_np).to(device, non_blocking=True),
         )
+
+    @torch.no_grad()
+    def _run_validation() -> float | None:
+        if sft_val_x is None and val_memmap is None:
+            return None
+        was_training = model.training
+        model.eval()
+        total_nll = 0.0
+        total_toks = 0
+        eval_ctx = (
+            torch.autocast(device_type=device.type, dtype=torch.bfloat16)
+            if use_bf16
+            else torch.autocast(device_type=device.type, enabled=False)
+        )
+        if sft_val_x is not None and sft_val_y is not None:
+            for i in range(0, len(sft_val_x), bsz):
+                xb = torch.from_numpy(sft_val_x[i : i + bsz]).to(device, non_blocking=True)
+                yb = torch.from_numpy(sft_val_y[i : i + bsz]).to(device, non_blocking=True)
+                with eval_ctx:
+                    out_v = model(xb, targets=yb)
+                n_act = int((yb != -100).sum().item())
+                if n_act > 0 and out_v.ce_loss is not None:
+                    total_nll += float(out_v.ce_loss.item()) * n_act
+                    total_toks += n_act
+        elif val_memmap is not None and len(val_memmap) > seq_len + 1:
+            eval_rng = np.random.default_rng(args.seed + 9999)
+            n_batches = 8
+            for _ in range(n_batches):
+                starts = eval_rng.integers(0, len(val_memmap) - seq_len - 1, size=bsz)
+                x_np = np.stack([val_memmap[s : s + seq_len].astype(np.int64) for s in starts])
+                y_np = np.stack([val_memmap[s + 1 : s + 1 + seq_len].astype(np.int64) for s in starts])
+                xb = torch.from_numpy(x_np).to(device, non_blocking=True)
+                yb = torch.from_numpy(y_np).to(device, non_blocking=True)
+                with eval_ctx:
+                    out_v = model(xb, targets=yb)
+                if out_v.ce_loss is not None:
+                    n_act = int(yb.numel())
+                    total_nll += float(out_v.ce_loss.item()) * n_act
+                    total_toks += n_act
+        if was_training:
+            model.train()
+        return (total_nll / float(total_toks)) if total_toks > 0 else None
 
     for step in range(start_step + 1, max_steps + 1):
         step_lr = cosine_lr_with_warmup(step, max_steps, warmup_steps, lr, min_lr)
@@ -736,8 +813,8 @@ def run_production_stage(args: argparse.Namespace) -> int:
                         t_probs = F.softmax(t_logits.float(), dim=-1)
 
                     kl_loss = F.kl_div(
-                        F.log_softmax(out.logits.float(), dim=-1),
-                        t_probs,
+                        F.log_softmax(out.logits.float(), dim=-1).reshape(-1, cfg.vocab_size),
+                        t_probs.reshape(-1, cfg.vocab_size),
                         reduction="batchmean",
                     )
                     mse_loss = torch.stack(
@@ -749,6 +826,7 @@ def run_production_stage(args: argparse.Namespace) -> int:
                     loss = args.mse_weight * mse_loss + args.kl_weight * kl_loss + args.ce_weight * out.ce_loss
                     kl_val = float(kl_loss.detach().item())
                     mse_val = float(mse_loss.detach().item())
+                    del t_out, t_logits, t_hiddens, t_probs
 
             (loss / float(grad_accum)).backward()
             accum_loss += float(loss.detach().item()) / float(grad_accum)
@@ -759,9 +837,26 @@ def run_production_stage(args: argparse.Namespace) -> int:
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         opt.step()
+        steps_in_window += 1
+
+        if not math.isfinite(accum_loss) or not math.isfinite(accum_ce):
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            raise RuntimeError(
+                f"[{args.stage}] Non-finite loss detected at step {step}: loss={accum_loss}, ce={accum_ce}"
+            )
 
         if step == start_step + 1 or step % max(1, args.log_interval) == 0 or step == max_steps:
-            elapsed = max(time.perf_counter() - t_start, 1e-6)
+            now = time.perf_counter()
+            elapsed = max(now - t_start, 1e-6)
+            win_sec = max(now - t_window_start, 1e-6)
+            tok_s = (steps_in_window * tokens_per_step) / win_sec
+            vram_gib = (
+                float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 3)
+                if device.type == "cuda"
+                else 0.0
+            )
+            t_window_start = now
+            steps_in_window = 0
             msg = (
                 f"[{args.stage}] step {step:5d}/{max_steps} | lr={step_lr:.2e} "
                 f"| alpha={model.cfg.bitlinear_alpha:.3f} | loss={accum_loss:.4f} | ce={accum_ce:.4f}"
@@ -770,7 +865,8 @@ def run_production_stage(args: argparse.Namespace) -> int:
                 msg += f" | kl={accum_kl:.4f} | mse={accum_mse:.4f}"
             msg += (
                 f" | pkm_cov={last_tel.get('pkm_slot_coverage_pct', 0.0):.2f}% "
-                f"| starved={last_tel.get('starved_blocks', 0)} | {elapsed:.1f}s"
+                f"| starved={last_tel.get('starved_blocks', 0)} "
+                f"| tok/s={tok_s:,.0f} | vram={vram_gib:.2f}GiB | {elapsed:.1f}s"
             )
             print(msg, flush=True)
             with open(telemetry_path, "a", encoding="utf-8") as tf:
@@ -787,20 +883,56 @@ def run_production_stage(args: argparse.Namespace) -> int:
                             "mse": accum_mse,
                             "pkm_cov": last_tel.get("pkm_slot_coverage_pct", 0.0),
                             "starved_blocks": last_tel.get("starved_blocks", 0),
+                            "tok_s": round(tok_s, 1),
+                            "peak_vram_gib": round(vram_gib, 3),
+                            "elapsed_sec": round(elapsed, 2),
                         }
                     )
                     + "\n"
                 )
 
+        eval_every = int(getattr(args, "eval_every", 0))
+        if eval_every > 0 and (step % eval_every == 0 or step == max_steps):
+            val_ce = _run_validation()
+            if val_ce is not None:
+                val_ppl = math.exp(min(val_ce, 20.0))
+                print(
+                    f"[eval:{args.stage}] step {step:5d}/{max_steps} | val_ce={val_ce:.4f} | val_ppl={val_ppl:.2f}",
+                    flush=True,
+                )
+                with open(telemetry_path, "a", encoding="utf-8") as tf:
+                    tf.write(
+                        json.dumps(
+                            {
+                                "event": "eval",
+                                "step": step,
+                                "stage": args.stage,
+                                "alpha": model.cfg.bitlinear_alpha,
+                                "val_ce": round(val_ce, 6),
+                                "val_ppl": round(val_ppl, 4),
+                            }
+                        )
+                        + "\n"
+                    )
+
+        if spot_stop_requested or stop_flag_path.exists():
+            emerg_path = args.out_dir / f"ckpt_{args.stage}_spot_emergency.pt"
+            _save_checkpoint(emerg_path, model, opt, step, args.stage, args.base_arch)
+            print(f"[train_surgery] SPOT EMERGENCY checkpoint saved at step {step}: {emerg_path}", flush=True)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            return 0
+
         if args.save_every > 0 and step % args.save_every == 0 and step < max_steps:
             _save_checkpoint(
-                args.out_dir / f"ckpt_{args.stage}_step{step}.pt",
+                args.out_dir / f"ckpt_{args.stage}_latest.pt",
                 model, opt, step, args.stage, args.base_arch,
             )
 
-    final_ckpt_path = args.out_dir / f"ckpt_{args.stage}.pt"
-    _save_checkpoint(final_ckpt_path, model, opt, max_steps, args.stage, args.base_arch)
-    print(f"[train_surgery] Saved checkpoint: {final_ckpt_path}", flush=True)
+    signal.signal(signal.SIGTERM, prev_sigterm)
+    if not getattr(args, "skip_final_save", False):
+        final_ckpt_path = args.out_dir / f"ckpt_{args.stage}.pt"
+        _save_checkpoint(final_ckpt_path, model, opt, max_steps, args.stage, args.base_arch)
+        print(f"[train_surgery] Saved checkpoint: {final_ckpt_path}", flush=True)
 
     # Optional automatic final `.trit` Export (ideal at end of Stage B / Stage C SFT!)
     if args.export_trit is not None or args.auto_export_trit:
@@ -861,6 +993,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mse-weight", type=float, default=1.0)
     p.add_argument("--ce-weight", type=float, default=0.2)
     p.add_argument("--save-every", type=int, default=0)
+    p.add_argument("--eval-every", type=int, default=0, help="Evaluate held-out val_ce every N steps (and at max_steps).")
+    p.add_argument("--sft-val-ratio", type=float, default=0.0, help="Optional held-out fraction of SFT JSONL for val_ce tracking.")
+    p.add_argument("--skip-final-save", action="store_true", help="Skip final checkpoint save (for throughput probes).")
     p.add_argument("--log-interval", type=int, default=1)
     p.add_argument("--export-trit", type=Path, default=None, help="Explicit output path to auto-export final .trit.")
     p.add_argument("--auto-export-trit", action="store_true", help="Auto-export final .trit into --out-dir after training.")
