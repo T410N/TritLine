@@ -62,12 +62,25 @@ def detect_device(requested: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
+def freeze_pkm_parameters(model: CPUNativeLM) -> int:
+    """Freeze all Tier 2 PKM parameters (`q_proj`, `keys1/2`, `log_temp`, `values`, `gate`)."""
+    frozen = 0
+    for block in model.blocks:
+        if block.pkm_memory is not None:
+            for param in block.pkm_memory.parameters():
+                if param.requires_grad:
+                    param.requires_grad_(False)
+                frozen += 1
+    return frozen
+
+
 def build_surgery_optimizer(
     model: CPUNativeLM,
     lr: float,
     weight_decay: float,
     betas: tuple[float, float] = (0.9, 0.95),
     prefer_8bit: bool = True,
+    pkm_lr_mult: float | None = None,
 ) -> tuple[torch.optim.Optimizer, str]:
     """Build AdamW (fused/8-bit on CUDA when requested) with strict PKM & 1D/Norm isolation."""
     decay_params: list[torch.nn.Parameter] = []
@@ -99,7 +112,7 @@ def build_surgery_optimizer(
         {"name": "no_decay", "params": no_decay_params, "weight_decay": 0.0, "lr": lr, "lr_scale": 1.0},
     ]
     if pkm_value_params:
-        mult = model.cfg.pkm_lr_mult
+        mult = float(model.cfg.pkm_lr_mult if pkm_lr_mult is None else pkm_lr_mult)
         groups.append(
             {
                 "name": "pkm_values",
@@ -329,7 +342,7 @@ def load_sft_jsonl_dataset(
 
 
 # ---------------------------------------------------------------------------
-# Online HF Teacher Helper for Stage A Alignment (`a_align`)
+# Online HF Teacher Helpers for Stage A (`a_align`) and Stage B/C Soft-Logit KL
 # ---------------------------------------------------------------------------
 
 def _load_online_teacher(
@@ -359,6 +372,137 @@ def _load_online_teacher(
         if "new_to_old" in vmap:
             vocab_idx = torch.tensor(vmap["new_to_old"], dtype=torch.long, device=device)
     return teacher, vocab_idx
+
+
+def _prepare_sliced_teacher_lm_head(
+    teacher_model: nn.Module,
+    teacher_vocab_idx: torch.Tensor | None,
+    vocab_size: int,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Pre-slice frozen teacher `lm_head` to student vocab so 151K logits are never allocated."""
+    base = getattr(teacher_model, "model", None)
+    lm_head = getattr(teacher_model, "lm_head", None)
+    cfg_obj = getattr(teacher_model, "config", None)
+    if (
+        base is None
+        or not isinstance(lm_head, nn.Linear)
+        or type(base).forward is nn.Module.forward
+        or getattr(cfg_obj, "final_logit_softcapping", None) is not None
+        or getattr(cfg_obj, "logit_scale", None) not in (None, 1.0)
+    ):
+        return None
+    w = lm_head.weight.detach()
+    b = lm_head.bias.detach() if lm_head.bias is not None else None
+    if teacher_vocab_idx is not None:
+        idx = teacher_vocab_idx.to(device=w.device, dtype=torch.long)
+        w_s = w.index_select(0, idx).contiguous()
+        b_s = b.index_select(0, idx).contiguous() if b is not None else None
+    elif w.size(0) > vocab_size:
+        w_s = w[:vocab_size].contiguous()
+        b_s = b[:vocab_size].contiguous() if b is not None else None
+    else:
+        w_s = w
+        b_s = b
+    return w_s, b_s
+
+
+def compute_online_teacher_kl(
+    student_logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    teacher_model: nn.Module,
+    vocab_size: int,
+    teacher_vocab_idx: torch.Tensor | None = None,
+    labels: torch.Tensor | None = None,
+    mask_ignored: bool = False,
+    need_hiddens: bool = False,
+    use_bf16: bool = True,
+    sliced_lm_head: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
+    """Compute memory-efficient Soft-Logit KL(p_teacher || p_student) with 48K vocab slicing.
+
+    - Executes teacher forward under `torch.no_grad()` + BF16 autocast (when enabled).
+    - Uses pre-sliced `lm_head` weights when supported to avoid allocating full 151K logits;
+      otherwise immediately slices & frees the full logit tensor before KL computation.
+    - When `mask_ignored=True` and `labels is not None` (Stage C SFT), computes KL strictly on
+      `labels != -100` (assistant response positions), guaranteeing zero KL grad elsewhere.
+    """
+    device = student_logits.device
+    active_mask_flat: torch.Tensor | None = None
+    if mask_ignored and labels is not None:
+        active_mask_flat = (labels != -100).reshape(-1)
+        if not bool(active_mask_flat.any().item()):
+            zero_kl = student_logits.float().sum() * 0.0
+            return zero_kl, ([] if need_hiddens else None)
+
+    autocast_enabled = bool(use_bf16 and device.type in {"cuda", "xpu", "cpu"})
+    with torch.no_grad():
+        t_in = teacher_vocab_idx[input_ids] if teacher_vocab_idx is not None else input_ids
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
+            if sliced_lm_head is not None:
+                w_sliced, b_sliced = sliced_lm_head
+                base_out = teacher_model.model(
+                    input_ids=t_in,
+                    output_hidden_states=need_hiddens,
+                    use_cache=False,
+                )
+                h_last = base_out.last_hidden_state
+                t_hiddens = list(base_out.hidden_states[1:]) if need_hiddens else None
+                del base_out
+                h_2d = h_last.reshape(-1, h_last.size(-1))
+                del h_last
+                if active_mask_flat is not None:
+                    h_2d = h_2d[active_mask_flat]
+                t_logits_2d = F.linear(
+                    h_2d,
+                    w_sliced.to(dtype=h_2d.dtype),
+                    b_sliced.to(dtype=h_2d.dtype) if b_sliced is not None else None,
+                )
+                del h_2d
+            else:
+                if (
+                    hasattr(teacher_model, "forward_with_hiddens")
+                    and type(teacher_model).forward is nn.Module.forward
+                ):
+                    full_logits, h_all = teacher_model.forward_with_hiddens(t_in)
+                    t_hiddens = h_all if need_hiddens else None
+                    del h_all
+                else:
+                    t_out = teacher_model(
+                        input_ids=t_in,
+                        output_hidden_states=need_hiddens,
+                        use_cache=False,
+                    )
+                    full_logits = t_out.logits if hasattr(t_out, "logits") else t_out
+                    t_hiddens = (
+                        list(t_out.hidden_states[1:])
+                        if (need_hiddens and hasattr(t_out, "hidden_states") and t_out.hidden_states is not None)
+                        else None
+                    )
+                    del t_out
+                full_2d = full_logits.reshape(-1, full_logits.size(-1))
+                del full_logits
+                if active_mask_flat is not None:
+                    full_2d = full_2d[active_mask_flat]
+                if teacher_vocab_idx is not None:
+                    t_logits_2d = full_2d.index_select(-1, teacher_vocab_idx)
+                elif full_2d.size(-1) > vocab_size:
+                    t_logits_2d = full_2d[:, :vocab_size]
+                else:
+                    t_logits_2d = full_2d
+                del full_2d
+        t_probs_2d = F.softmax(t_logits_2d.float(), dim=-1)
+        del t_logits_2d
+
+    s_2d = student_logits.reshape(-1, vocab_size)
+    if active_mask_flat is not None:
+        s_2d = s_2d[active_mask_flat]
+    kl_loss = F.kl_div(
+        F.log_softmax(s_2d.float(), dim=-1),
+        t_probs_2d,
+        reduction="batchmean",
+    )
+    del t_probs_2d
+    return kl_loss, t_hiddens
 
 
 # ---------------------------------------------------------------------------
@@ -606,10 +750,22 @@ def run_production_stage(args: argparse.Namespace) -> int:
     # 3. Selective torch.compile (`mixers_only` avoids dynamic sparse FFN/PKM graph breaks!)
     compiled_mode = apply_selective_compile(model, args.compile)
 
+    freeze_pkm = bool(getattr(args, "freeze_pkm", False))
+    if freeze_pkm:
+        frozen_pkm_cnt = freeze_pkm_parameters(model)
+        print(f"[pkm] Froze {frozen_pkm_cnt} PKM parameter tensors (--freeze-pkm).", flush=True)
+
     lr = args.lr if args.lr is not None else float(train_cfg.get("lr", 3e-4))
     min_lr = args.min_lr if args.min_lr is not None else float(train_cfg.get("min_lr", lr * 0.1))
     warmup_steps = args.warmup_steps if args.warmup_steps is not None else int(train_cfg.get("warmup_steps", 0))
-    wd = float(train_cfg.get("weight_decay", 0.05))
+    sft_wd = float(getattr(args, "sft_weight_decay", 0.0))
+    wd = sft_wd if args.stage == "sft" else float(train_cfg.get("weight_decay", 0.05))
+    cli_pkm_lr_mult = getattr(args, "pkm_lr_mult", None)
+    effective_pkm_lr_mult = (
+        float(cli_pkm_lr_mult)
+        if cli_pkm_lr_mult is not None
+        else (1.0 if args.stage == "sft" else float(cfg.pkm_lr_mult))
+    )
     beta1 = float(train_cfg.get("beta1", 0.9))
     beta2 = float(train_cfg.get("beta2", 0.95))
     grad_clip = float(train_cfg.get("grad_clip", 1.0))
@@ -625,6 +781,7 @@ def run_production_stage(args: argparse.Namespace) -> int:
         weight_decay=wd,
         betas=(beta1, beta2),
         prefer_8bit=args.use_8bit_adam,
+        pkm_lr_mult=effective_pkm_lr_mult,
     )
     start_step = 0
     if resume_ckpt is not None and "optimizer_state_dict" in resume_ckpt:
@@ -633,11 +790,20 @@ def run_production_stage(args: argparse.Namespace) -> int:
         print(f"[resume] Restored optimizer state; continuing from step {start_step + 1}..{max_steps}", flush=True)
 
     use_bf16 = (args.dtype == "bf16") and (device.type in {"cuda", "xpu", "cpu"})
+    teacher_kl_weight = float(getattr(args, "teacher_kl_weight", 0.0))
+    if teacher_kl_weight < 0.0:
+        raise ValueError(f"--teacher-kl-weight must be >= 0.0, got {teacher_kl_weight}.")
+    if args.stage in {"b_qat", "sft"} and teacher_kl_weight > 0.0 and not args.teacher_model:
+        raise ValueError(
+            f"Stage '{args.stage}' with --teacher-kl-weight={teacher_kl_weight} > 0 requires --teacher-model."
+        )
 
     print(format_budget_report(cfg))
+    pkm_mode_str = "frozen" if freeze_pkm else f"{effective_pkm_lr_mult:g}x"
     print(
         f"[train_surgery] base_arch={args.base_arch} stage={args.stage} device={device} dtype={args.dtype} "
-        f"compile={compiled_mode} optimizer={opt_name} steps={start_step + 1}..{max_steps} "
+        f"compile={compiled_mode} optimizer={opt_name} wd={wd} pkm={pkm_mode_str} "
+        f"teacher_kl_w={teacher_kl_weight} steps={start_step + 1}..{max_steps} "
         f"bsz={bsz}x{grad_accum} seq_len={seq_len} grad_ckpt={cfg.gradient_checkpointing}",
         flush=True,
     )
@@ -647,6 +813,7 @@ def run_production_stage(args: argparse.Namespace) -> int:
     sft_y: np.ndarray | None = None
     sft_val_x: np.ndarray | None = None
     sft_val_y: np.ndarray | None = None
+    sft_pad_id: int | None = None
     memmap_data: np.memmap | None = None
     val_memmap: np.memmap | None = None
     if args.stage == "sft" and args.sft_jsonl is not None:
@@ -655,6 +822,7 @@ def run_production_stage(args: argparse.Namespace) -> int:
         all_x, all_y, sft_info = load_sft_jsonl_dataset(
             args.sft_jsonl, args.tokenizer, seq_len=seq_len, vocab_size=cfg.vocab_size
         )
+        sft_pad_id = int(sft_info["pad_id"])
         val_ratio = float(getattr(args, "sft_val_ratio", 0.0))
         if val_ratio > 0.0 and len(all_x) >= 10:
             split_rng = np.random.default_rng(args.seed)
@@ -678,13 +846,25 @@ def run_production_stage(args: argparse.Namespace) -> int:
         if (args.data_dir / "val.bin").exists():
             val_memmap = np.memmap(args.data_dir / "val.bin", dtype=np.uint16, mode="r")
 
-    # 5. Optional frozen BF16 online teacher for Stage A (`a_align`)
+    # 5. Optional frozen BF16 online teacher for Stage A (`a_align`) and Stage B/C Soft-Logit KL
     teacher_model: nn.Module | None = None
     teacher_vocab_idx: torch.Tensor | None = None
-    if args.stage == "a_align" and args.teacher_model:
-        print(f"[stage_a] Loading online BF16 teacher: {args.teacher_model}", flush=True)
+    teacher_sliced_lm_head: tuple[torch.Tensor, torch.Tensor | None] | None = None
+    use_stage_a_teacher = (args.stage == "a_align" and bool(args.teacher_model))
+    use_stage_bc_teacher = (
+        args.stage in {"b_qat", "sft"} and teacher_kl_weight > 0.0 and bool(args.teacher_model)
+    )
+    teacher_use_bf16 = use_bf16 or use_stage_bc_teacher
+    if use_stage_a_teacher or use_stage_bc_teacher:
+        print(
+            f"[{args.stage}] Loading online {'BF16' if teacher_use_bf16 else 'FP32'} teacher: {args.teacher_model}",
+            flush=True,
+        )
         teacher_model, teacher_vocab_idx = _load_online_teacher(
-            args.teacher_model, args.vocab_map, device=device, use_bf16=use_bf16
+            args.teacher_model, args.vocab_map, device=device, use_bf16=teacher_use_bf16
+        )
+        teacher_sliced_lm_head = _prepare_sliced_teacher_lm_head(
+            teacher_model, teacher_vocab_idx, vocab_size=cfg.vocab_size
         )
 
     rng = np.random.default_rng(args.seed + start_step)
@@ -785,6 +965,10 @@ def run_production_stage(args: argparse.Namespace) -> int:
 
         for _ in range(grad_accum):
             x, y = _sample_microbatch()
+            valid_token_mask: torch.Tensor | None = None
+            if sft_pad_id is not None:
+                valid_token_mask = (x != sft_pad_id) | (y != -100)
+
             if use_bf16:
                 ctx = torch.autocast(device_type=device.type, dtype=torch.bfloat16)
             else:
@@ -792,31 +976,31 @@ def run_production_stage(args: argparse.Namespace) -> int:
 
             with ctx:
                 need_hiddens = (args.stage == "a_align" and teacher_model is not None)
-                out = model(x, targets=y, return_hidden_states=need_hiddens)
+                out = model(
+                    x,
+                    targets=y,
+                    return_hidden_states=need_hiddens,
+                    valid_token_mask=valid_token_mask,
+                )
                 assert out.loss is not None and out.ce_loss is not None
                 loss = out.loss
                 kl_val = 0.0
                 mse_val = 0.0
 
                 if need_hiddens and teacher_model is not None and out.hidden_states is not None:
-                    with torch.no_grad():
-                        # Map pruned student IDs back to teacher vocab IDs when vocab_map is provided
-                        t_in = teacher_vocab_idx[x] if teacher_vocab_idx is not None else x
-                        t_out = teacher_model(input_ids=t_in, output_hidden_states=True, use_cache=False)
-                        t_logits = t_out.logits
-                        if teacher_vocab_idx is not None:
-                            t_logits = t_logits.index_select(-1, teacher_vocab_idx)
-                        elif t_logits.size(-1) > cfg.vocab_size:
-                            t_logits = t_logits[..., : cfg.vocab_size]
-                        # HF hidden_states = [embed_out, layer_0_out, ..., layer_{L-1}_out]
-                        t_hiddens = list(t_out.hidden_states[1:])
-                        t_probs = F.softmax(t_logits.float(), dim=-1)
-
-                    kl_loss = F.kl_div(
-                        F.log_softmax(out.logits.float(), dim=-1).reshape(-1, cfg.vocab_size),
-                        t_probs.reshape(-1, cfg.vocab_size),
-                        reduction="batchmean",
+                    kl_loss, t_hiddens = compute_online_teacher_kl(
+                        student_logits=out.logits,
+                        input_ids=x,
+                        teacher_model=teacher_model,
+                        vocab_size=cfg.vocab_size,
+                        teacher_vocab_idx=teacher_vocab_idx,
+                        labels=None,
+                        mask_ignored=False,
+                        need_hiddens=True,
+                        use_bf16=teacher_use_bf16,
+                        sliced_lm_head=teacher_sliced_lm_head,
                     )
+                    assert t_hiddens is not None
                     mse_loss = torch.stack(
                         [
                             F.mse_loss(sh.float(), th.float())
@@ -826,7 +1010,22 @@ def run_production_stage(args: argparse.Namespace) -> int:
                     loss = args.mse_weight * mse_loss + args.kl_weight * kl_loss + args.ce_weight * out.ce_loss
                     kl_val = float(kl_loss.detach().item())
                     mse_val = float(mse_loss.detach().item())
-                    del t_out, t_logits, t_hiddens, t_probs
+                    del t_hiddens
+                elif use_stage_bc_teacher and teacher_model is not None:
+                    kl_loss, _ = compute_online_teacher_kl(
+                        student_logits=out.logits,
+                        input_ids=x,
+                        teacher_model=teacher_model,
+                        vocab_size=cfg.vocab_size,
+                        teacher_vocab_idx=teacher_vocab_idx,
+                        labels=y,
+                        mask_ignored=(args.stage == "sft"),
+                        need_hiddens=False,
+                        use_bf16=teacher_use_bf16,
+                        sliced_lm_head=teacher_sliced_lm_head,
+                    )
+                    loss = out.loss + teacher_kl_weight * kl_loss
+                    kl_val = float(kl_loss.detach().item())
 
             (loss / float(grad_accum)).backward()
             accum_loss += float(loss.detach().item()) / float(grad_accum)
@@ -862,7 +1061,10 @@ def run_production_stage(args: argparse.Namespace) -> int:
                 f"| alpha={model.cfg.bitlinear_alpha:.3f} | loss={accum_loss:.4f} | ce={accum_ce:.4f}"
             )
             if teacher_model is not None:
-                msg += f" | kl={accum_kl:.4f} | mse={accum_mse:.4f}"
+                if args.stage == "a_align":
+                    msg += f" | kl={accum_kl:.4f} | mse={accum_mse:.4f}"
+                else:
+                    msg += f" | kl={accum_kl:.4f}"
             msg += (
                 f" | pkm_cov={last_tel.get('pkm_slot_coverage_pct', 0.0):.2f}% "
                 f"| starved={last_tel.get('starved_blocks', 0)} "
@@ -964,7 +1166,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dry-run-mini", action="store_true", help="Run full CPU end-to-end mini surgical verification.")
     p.add_argument("--source-checkpoint", type=Path, default=None, help="HF safetensors file/dir for initial surgery.")
     p.add_argument("--vocab-map", type=Path, default=None, help="48K vocab_map.json for surgery & teacher logit slicing.")
-    p.add_argument("--teacher-model", type=str, default=None, help="HF repo ID or local path for Stage A online KL+MSE.")
+    p.add_argument(
+        "--teacher-model",
+        type=str,
+        default=None,
+        help="HF repo ID or local path for online BF16 teacher (Stage A KL+MSE, Stage B/C Soft-Logit KL).",
+    )
     p.add_argument("--init-checkpoint", type=Path, default=None)
     p.add_argument("--resume", type=Path, default=None, help="Resume model + optimizer + step from checkpoint.")
     p.add_argument("--data-dir", type=Path, default=None, help="Directory containing uint16 train.bin/val.bin.")
@@ -990,8 +1197,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--alpha-end", type=float, default=1.0)
     p.add_argument("--alpha-anneal-frac", type=float, default=1.0)
     p.add_argument("--kl-weight", type=float, default=0.5)
+    p.add_argument(
+        "--teacher-kl-weight",
+        type=float,
+        default=0.0,
+        help="Optional online BF16 teacher Soft-Logit KL weight for Stage B/C (default 0.0 = disabled).",
+    )
     p.add_argument("--mse-weight", type=float, default=1.0)
     p.add_argument("--ce-weight", type=float, default=0.2)
+    p.add_argument(
+        "--sft-weight-decay",
+        type=float,
+        default=0.0,
+        help="Weight decay for Stage C SFT 2D weights (default 0.0 to avoid 1.58-bit master weight sign flips).",
+    )
+    p.add_argument(
+        "--freeze-pkm",
+        action="store_true",
+        help="Freeze all Tier 2 PKM parameters (values, keys, q_proj, log_temp, gate).",
+    )
+    p.add_argument(
+        "--pkm-lr-mult",
+        type=float,
+        default=None,
+        help="Override PKM values LR multiplier (defaults to 1.0 in Stage C SFT, config pkm_lr_mult in Stage A/B).",
+    )
     p.add_argument("--save-every", type=int, default=0)
     p.add_argument("--eval-every", type=int, default=0, help="Evaluate held-out val_ce every N steps (and at max_steps).")
     p.add_argument("--sft-val-ratio", type=float, default=0.0, help="Optional held-out fraction of SFT JSONL for val_ce tracking.")

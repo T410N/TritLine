@@ -86,18 +86,26 @@ class HybridBlock(nn.Module):
         state: LayerState = None,
         return_state: bool = False,
         apply_pkm: bool = True,
+        valid_token_mask: Tensor | None = None,
     ) -> tuple[Tensor, LayerState, Tensor, FFNStats]:
         if self.norm_placement == "qk_reorder_ln":
             assert self.post_mixer_norm is not None and self.post_ffn_norm is not None
             mixed, next_state = self.mixer(x, state=state, return_state=return_state)
             x = x + self.post_mixer_norm(mixed)
-            ffn_out, aux_loss, ffn_stats = self.ffn(x)
+            if valid_token_mask is not None:
+                ffn_out, aux_loss, ffn_stats = self.ffn(x, valid_token_mask=valid_token_mask)
+            else:
+                ffn_out, aux_loss, ffn_stats = self.ffn(x)
             x = x + self.post_ffn_norm(ffn_out)
         else:
             assert self.norm1 is not None and self.norm2 is not None
             mixed, next_state = self.mixer(self.norm1(x), state=state, return_state=return_state)
             x = x + mixed
-            ffn_out, aux_loss, ffn_stats = self.ffn(self.norm2(x))
+            ffn_in = self.norm2(x)
+            if valid_token_mask is not None:
+                ffn_out, aux_loss, ffn_stats = self.ffn(ffn_in, valid_token_mask=valid_token_mask)
+            else:
+                ffn_out, aux_loss, ffn_stats = self.ffn(ffn_in)
             x = x + ffn_out
 
         if apply_pkm and self.pkm_memory is not None:
@@ -305,8 +313,14 @@ class CPUNativeLM(nn.Module):
         states: list[LayerState] | None = None,
         return_states: bool = False,
         return_hidden_states: bool = False,
+        valid_token_mask: Tensor | None = None,
     ) -> LMOutput:
         x = self.tok_emb(input_ids)
+        vtm: Tensor | None = (
+            valid_token_mask.to(device=x.device, dtype=torch.bool)
+            if valid_token_mask is not None
+            else None
+        )
         next_states: list[LayerState] | None = [] if return_states else None
         hidden_states: list[Tensor] | None = [] if return_hidden_states else None
         aux_losses: list[Tensor] = []
@@ -326,14 +340,24 @@ class CPUNativeLM(nn.Module):
                 # forward and checkpoint recompute see bit-identical router_bias & bucket shapes.
                 # Run pkm_memory outside grad_checkpoint so FFN atomic index_add_ 1-ULP variance
                 # can never alter PKM unique_slot count between forward and recompute.
-                def _run_block(inp: Tensor, blk: HybridBlock = block) -> tuple[Tensor, Tensor]:
+                def _run_block(
+                    inp: Tensor,
+                    blk: HybridBlock = block,
+                    mask_ref: Tensor | None = vtm,
+                ) -> tuple[Tensor, Tensor]:
                     ffn_mod = blk.ffn
                     has_auto = hasattr(ffn_mod, "auto_update_router_bias")
                     prev_auto = getattr(ffn_mod, "auto_update_router_bias", False)
                     if has_auto:
                         ffn_mod.auto_update_router_bias = False
                     try:
-                        out_h, _, al, _ = blk(inp, state=None, return_state=False, apply_pkm=False)
+                        out_h, _, al, _ = blk(
+                            inp,
+                            state=None,
+                            return_state=False,
+                            apply_pkm=False,
+                            valid_token_mask=mask_ref,
+                        )
                         return out_h, al
                     finally:
                         if has_auto:
@@ -363,7 +387,10 @@ class CPUNativeLM(nn.Module):
                     x_in_ckpt.register_hook(_post_bwd_bias_hook)
             else:
                 x, new_state, aux_loss, stats = block(
-                    x, state=layer_state, return_state=return_states
+                    x,
+                    state=layer_state,
+                    return_state=return_states,
+                    valid_token_mask=vtm,
                 )
             aux_losses.append(aux_loss)
             stats_list.append(stats)

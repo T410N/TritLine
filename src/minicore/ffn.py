@@ -283,11 +283,23 @@ class SparseMicroBlockFFN(nn.Module):
         out_flat.index_add_(0, sorted_tokens, y_cat.to(out_flat.dtype))
         return out_flat, relu2_zeros, relu2_total
 
-    def forward(self, x: Tensor) -> tuple[Tensor, Tensor, FFNStats]:
+    def forward(
+        self,
+        x: Tensor,
+        valid_token_mask: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, FFNStats]:
         orig_shape = x.shape
         x_flat = x.reshape(-1, self.d_model)
         n_tokens = x_flat.shape[0]
         device = x.device
+
+        valid_mask_flat: Tensor | None = None
+        if valid_token_mask is not None:
+            valid_mask_flat = valid_token_mask.reshape(-1).to(device=device, dtype=torch.bool)
+            if valid_mask_flat.shape[0] != n_tokens:
+                raise ValueError(
+                    f"valid_token_mask length ({valid_mask_flat.shape[0]}) != n_tokens ({n_tokens})."
+                )
 
         # 1. Routing: "aux" (Switch loss) vs "bias" (Loss-Free Dynamic Bias)
         router_logits = self.router(x_flat)
@@ -304,13 +316,24 @@ class SparseMicroBlockFFN(nn.Module):
             topk_weights = topk_vals / (topk_vals.sum(dim=-1, keepdim=True) + 1e-9)
 
         flat_blocks = topk_idx.reshape(-1)
-        block_hits = torch.bincount(flat_blocks, minlength=self.n_blocks)
-        f_i = block_hits.float() / float(n_tokens * self.top_k)
+        if valid_mask_flat is not None:
+            flat_valid = valid_mask_flat.unsqueeze(1).expand(-1, self.top_k).reshape(-1).to(torch.long)
+            block_hits = torch.zeros(self.n_blocks, device=device, dtype=torch.long)
+            block_hits.scatter_add_(0, flat_blocks, flat_valid)
+            valid_slots = flat_valid.sum().float().clamp(min=1.0)
+            f_i = block_hits.float() / valid_slots
+        else:
+            block_hits = torch.bincount(flat_blocks, minlength=self.n_blocks)
+            f_i = block_hits.float() / float(n_tokens * self.top_k)
 
         if self.load_balance_mode == "bias":
             aux_loss = torch.zeros((), device=device, dtype=x.dtype)
         else:
-            p_i = router_probs.mean(dim=0)
+            if valid_mask_flat is not None:
+                m = valid_mask_flat.float().unsqueeze(-1)
+                p_i = (router_probs * m).sum(dim=0) / m.sum().clamp(min=1.0)
+            else:
+                p_i = router_probs.mean(dim=0)
             aux_loss = (self.n_blocks * torch.sum(f_i * p_i)).to(x.dtype)
 
         # 2. Sort token-slot assignments by block ID
@@ -446,7 +469,12 @@ class DenseFFN(nn.Module):
         )
         self.last_stats: FFNStats | None = None
 
-    def forward(self, x: Tensor) -> tuple[Tensor, Tensor, FFNStats]:
+    def forward(
+        self,
+        x: Tensor,
+        valid_token_mask: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, FFNStats]:
+        del valid_token_mask
         h = self.w_up(x)
         h = F.relu(h)
         h = h * h
